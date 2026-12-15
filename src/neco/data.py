@@ -1,6 +1,8 @@
 """CIFAR-10 and Flowers102 data preparation."""
 
 import random
+from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 import torch
@@ -9,9 +11,9 @@ from torchvision import datasets, transforms
 from torchvision.transforms import InterpolationMode
 
 
-def _cifar10(root, split_seed):
+def _cifar10(root, *, image_size, split_seed):
     train_transform = transforms.Compose([
-        transforms.RandomCrop(32, padding=4), transforms.RandomHorizontalFlip(), transforms.ToTensor(),
+        transforms.RandomCrop(image_size, padding=4), transforms.RandomHorizontalFlip(), transforms.ToTensor(),
     ])
     eval_transform = transforms.ToTensor()
     train_data = datasets.CIFAR10(root, train=True, transform=train_transform, download=True)
@@ -29,7 +31,8 @@ def _cifar10(root, split_seed):
     return Subset(train_data, train_indices), Subset(val_data, val_indices), test_data
 
 
-def _flowers102(root, image_size):
+def _flowers102(root, *, image_size, split_seed):
+    # Flowers102 uses official splits, independent of the CIFAR holdout seed.
     normalize = transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
     train_transform = transforms.Compose([
         transforms.RandomResizedCrop(image_size, scale=(0.08, 1.0), interpolation=InterpolationMode.BICUBIC),
@@ -51,6 +54,23 @@ def _flowers102(root, image_size):
     )
 
 
+@dataclass(frozen=True)
+class DatasetSpec:
+    splits: Callable
+    num_classes: int
+    image_size: int
+    recipe: str
+    small_image_stem: bool = False
+    fixed_image_size: bool = False
+
+
+DATASETS = {
+    "cifar10": DatasetSpec(_cifar10, num_classes=10, image_size=32, recipe="cifar-sgd",
+                           small_image_stem=True, fixed_image_size=True),
+    "flowers102": DatasetSpec(_flowers102, num_classes=102, image_size=224, recipe="flowers-adamw"),
+}
+
+
 def _seed_worker(_worker_id):
     seed = torch.initial_seed() % (2 ** 32)
     random.seed(seed)
@@ -58,10 +78,9 @@ def _seed_worker(_worker_id):
 
 
 def build_loaders(args):
-    if args.dataset == "cifar10":
-        splits = _cifar10(args.data_root, args.split_seed)
-    else:
-        splits = _flowers102(args.data_root, args.image_size)
+    splits = DATASETS[args.dataset].splits(
+        args.data_root, image_size=args.image_size, split_seed=args.split_seed,
+    )
     return tuple(
         DataLoader(
             dataset, batch_size=args.batch_size, shuffle=index == 0,

@@ -24,7 +24,17 @@ The core operator requires PyTorch. Use a PyTorch and torchvision build suitable
 
 The replacement retains the convolution's channels, kernel size, stride, padding, dilation, and padding mode. Targets are explicit dotted paths to dense `nn.Conv2d` layers. Replacement initializes fresh NeCO weights. Apply it before creating the optimizer.
 
-## Classification experiments
+## Train a model
+
+Use one entry point to choose the model, dataset, and training settings.
+
+    python -m neco.train --model neco-resnet18 --dataset flowers102 --epochs 200 --amp
+
+Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102. This model uses standard ResNet18 with the 16 residual-branch convolutions replaced by NeCO. Flowers102 supplies the 102-class head and the 224×224 input size. Each dataset has a default training recipe. Pass `--recipe` to select a different one, and `--batch-size`, `--eval-every`, `--image-size`, or `--seed` to set experiment parameters. CIFAR-10 uses its native 32×32 input size.
+
+For a local CPU run, pass `--device cpu --epochs 1`. The default device is CUDA. Run `python -m neco.train --help` to see registered models, datasets, and recipes.
+
+## Run a comparison
 
 | Experiment | Variants |
 | --- | --- |
@@ -38,10 +48,11 @@ The replacement retains the convolution's channels, kernel size, stride, padding
 
 CIFAR-10 uses a seeded, stratified 45,000/5,000 training/validation split, SGD, and learning-rate drops after epochs 100, 150, and 180. Flowers102 uses the official splits, 224×224 inputs, AdamW, five warmup epochs, and cosine decay. Both recipes default to 200 epochs with validation every five. CIFAR-10 tests the last checkpoint. Flowers102 tests the checkpoint with the highest validation Top-1 accuracy.
 
-Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run just one model. For a short local run, pass `--device cpu --epochs 1`.
+Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison.
 
 ## Source layout
 
 - `src/neco/layers.py` and `src/neco/replace.py` contain the operator and replacement function.
-- `src/neco/models.py` contains the ResNet18 pair, original NeCONet18, and MobileNetV1 variants.
-- `src/neco/data.py` and `src/neco/train.py` contain the dataset recipes and experiment runner.
+- Register a model factory in `MODELS` in `src/neco/models.py`. It accepts a class count and a small-image stem flag.
+- Register the dataset loader and class count in `DATASETS` in `src/neco/data.py`.
+- Add a training policy in `RECIPES` in `src/neco/recipes.py`. The shared runner is `src/neco/train.py`.

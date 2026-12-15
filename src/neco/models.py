@@ -1,5 +1,9 @@
 """Backbones used in the classification experiments."""
 
+from dataclasses import dataclass
+from functools import partial
+from typing import Callable
+
 from torch import nn
 from torchvision.models import resnet18
 
@@ -127,3 +131,23 @@ def mobilenet_v1(num_classes, *, cifar=False, operator="conv", hidden_ratio=0.5)
         stem, nn.Sequential(*units), nn.AdaptiveAvgPool2d(1),
         nn.Conv2d(inputs, num_classes, 1), nn.Flatten(1),
     )
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    build: Callable[..., nn.Module]
+    benchmark: bool = False
+
+
+# Factories accept the class count and the stem choice from the dataset spec.
+MODELS = {
+    "resnet18": ModelSpec(standard_resnet18),
+    "neco-resnet18": ModelSpec(neco_resnet18),
+    "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
+    "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),
+    "sigmoid-gate": ModelSpec(partial(OriginalNeCONet18, activation="sigmoid")),
+    "sigmoid-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="sigmoid", disable_soma_gate=True)),
+    "mobilenetv1": ModelSpec(mobilenet_v1, benchmark=True),
+    "bsconv-u-mobilenetv1": ModelSpec(partial(mobilenet_v1, operator="bsconv-u"), benchmark=True),
+    "neco-mobilenetv1": ModelSpec(partial(mobilenet_v1, operator="neco"), benchmark=True),
+}

@@ -3,9 +3,9 @@
 import argparse
 import csv
 import json
-import math
 import platform
 import random
+from dataclasses import asdict
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -15,8 +15,9 @@ import torch
 from torch.nn import functional as F
 from tqdm.auto import tqdm
 
-from .data import build_loaders
-from .models import OriginalNeCONet18, mobilenet_v1, neco_resnet18, standard_resnet18
+from .data import DATASETS, build_loaders
+from .models import MODELS
+from .recipes import RECIPES
 
 
 SUITES = {
@@ -27,21 +28,21 @@ SUITES = {
     "mobilenetv1": ("mobilenetv1", "bsconv-u-mobilenetv1", "neco-mobilenetv1"),
 }
 
-CLASS_COUNTS = {"cifar10": 10, "flowers102": 102}
-SGD_MILESTONES = (100, 150, 180)
-
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", choices=CLASS_COUNTS, required=True)
-    parser.add_argument("--experiment", choices=SUITES, default="resnet18-replacement")
-    parser.add_argument("--variant", help="Train only the named variant in the selected experiment.")
+    parser.add_argument("--dataset", choices=DATASETS, default="flowers102", help="Default: flowers102.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--model", choices=MODELS, help="Train one model. Default: neco-resnet18.")
+    selection.add_argument("--experiment", choices=SUITES, help="Train a preset comparison instead.")
+    parser.add_argument("--variant", help="Train one member of a comparison selected with --experiment.")
+    parser.add_argument("--recipe", choices=RECIPES, help="Use a training recipe other than the dataset default.")
     parser.add_argument("--data-root", type=Path, default=Path("data"))
     parser.add_argument("--output-dir", type=Path, default=Path("runs"))
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--image-size", type=int, help="Flowers102 input size, default 224.")
+    parser.add_argument("--image-size", type=int, help="Input image size. Defaults to the dataset size.")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split-seed", type=int, default=42, help="Seed for the CIFAR-10 validation holdout.")
@@ -50,31 +51,33 @@ def parse_args(argv=None):
     parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="disabled")
     parser.add_argument("--project", default="neco-vision")
     args = parser.parse_args(argv)
-    cifar = args.dataset == "cifar10"
+    if args.variant:
+        if args.model:
+            parser.error("Choose --model or --variant, not both.")
+        args.experiment = args.experiment or "resnet18-replacement"
+        if args.variant not in SUITES[args.experiment]:
+            parser.error(f"Choose one of {', '.join(SUITES[args.experiment])} for --variant.")
+    if args.experiment is None:
+        args.model = args.model or "neco-resnet18"
+
+    dataset = DATASETS[args.dataset]
+    args.recipe = args.recipe or dataset.recipe
     if args.batch_size is None:
-        args.batch_size = 128 if cifar else 32
+        args.batch_size = RECIPES[args.recipe].batch_size
     if args.image_size is None:
-        args.image_size = 32 if cifar else 224
-    if min(args.epochs, args.eval_every, args.batch_size, args.image_size) < 1 or args.workers < 0:
-        parser.error("Epochs, validation interval, batch size, and image size must be positive; workers may be zero.")
-    if cifar and args.image_size != 32:
-        parser.error("The CIFAR-10 recipe uses 32x32 images.")
-    if args.variant and args.variant not in SUITES[args.experiment]:
-        parser.error(f"Choose one of {', '.join(SUITES[args.experiment])} for --variant.")
+        args.image_size = dataset.image_size
+    if min(args.epochs, args.eval_every, args.batch_size, args.image_size) < 1:
+        parser.error("Epochs, validation interval, batch size, and image size must be positive.")
+    if min(args.workers, args.seed, args.split_seed) < 0:
+        parser.error("Workers and seeds must be nonnegative.")
+    if dataset.fixed_image_size and args.image_size != dataset.image_size:
+        parser.error(f"{args.dataset} uses {dataset.image_size}x{dataset.image_size} images.")
     return args
 
 
-def build_model(args, variant):
-    classes = CLASS_COUNTS[args.dataset]
-    cifar = args.dataset == "cifar10"
-    if args.experiment == "resnet18-replacement":
-        factory = standard_resnet18 if variant == "resnet18" else neco_resnet18
-        return factory(classes, cifar=cifar)
-    if args.experiment == "neconet18-ablation":
-        return OriginalNeCONet18(classes, cifar=cifar, activation=variant.split("-")[0],
-                                 disable_soma_gate=variant.endswith("-no-gate"))
-    operator = {"mobilenetv1": "conv", "bsconv-u-mobilenetv1": "bsconv-u", "neco-mobilenetv1": "neco"}[variant]
-    return mobilenet_v1(classes, cifar=cifar, operator=operator)
+def build_model(args, name):
+    dataset = DATASETS[args.dataset]
+    return MODELS[name].build(dataset.num_classes, cifar=dataset.small_image_stem)
 
 
 def _seed(seed):
@@ -84,20 +87,6 @@ def _seed(seed):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-
-def _optimizer(model, cifar):
-    if cifar:
-        return torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9, weight_decay=1e-4)
-    return torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.05)
-
-
-def _learning_rate(epoch, epochs, cifar):
-    if cifar:
-        return 0.1 * 0.1 ** sum(epoch > milestone for milestone in SGD_MILESTONES)
-    if epoch <= 5:
-        return 5e-4 * epoch / 5
-    progress = (epoch - 1 - 5) / max(1, epochs - 5)
-    return 1e-6 + (5e-4 - 1e-6) * (1.0 + math.cos(math.pi * progress)) / 2.0
 
 
 def run_epoch(model, loader, device, label, classes, *, optimizer=None, scaler=None, channels_last=False,
@@ -129,7 +118,7 @@ def run_epoch(model, loader, device, label, classes, *, optimizer=None, scaler=N
 
             loss_sum += loss.detach() * labels.numel()
             total += labels.numel()
-            pred = logits.detach().topk(5, dim=1).indices
+            pred = logits.detach().topk(min(5, classes), dim=1).indices
             top5 += pred.eq(labels[:, None]).any(dim=1).sum()
             confusion += torch.bincount(labels * classes + pred[:, 0], minlength=confusion.numel())
 
@@ -170,18 +159,18 @@ def benchmark_inference(model, device, image_size, channels_last):
     return {"inference_batch1_ms": median(times), "inference_device": hardware}
 
 
-def _save_checkpoint(path, model, epoch):
+def _save_checkpoint(path, model, epoch, config):
     temporary = path.with_suffix(".tmp")
-    torch.save({"model_state": model.state_dict(), "epoch": epoch}, temporary)
+    torch.save({"model_state": model.state_dict(), "epoch": epoch, "config": config}, temporary)
     temporary.replace(path)
 
 
 def train_variant(args, variant, output, config, group):
     output.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
-    cifar = args.dataset == "cifar10"
-    channels_last = not cifar and device.type == "cuda"
-    classes = CLASS_COUNTS[args.dataset]
+    recipe = RECIPES[args.recipe]
+    channels_last = recipe.channels_last and device.type == "cuda"
+    classes = DATASETS[args.dataset].num_classes
     _seed(args.seed)
     train, val, test = build_loaders(args)
     model = build_model(args, variant).to(device)
@@ -190,11 +179,12 @@ def train_variant(args, variant, output, config, group):
     params = sum(p.numel() for p in model.parameters())
     config = {**config, "params": params, "train_images": len(train.dataset),
               "val_images": len(val.dataset), "test_images": len(test.dataset),
-              "test_selection": "fixed final epoch" if cifar else "best validation Top-1"}
-    optimizer = _optimizer(model, cifar)
+              "test_selection": "best validation Top-1" if recipe.best_checkpoint else "fixed final epoch",
+              "recipe_settings": asdict(recipe)}
+    optimizer = recipe.build_optimizer(model)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and args.amp)
     best = None
-    checkpoint = output / ("final.pth" if cifar else "best.pth")
+    checkpoint = output / ("best.pth" if recipe.best_checkpoint else "final.pth")
     log_run = None
     if args.wandb_mode != "disabled":
         import wandb
@@ -207,12 +197,12 @@ def train_variant(args, variant, output, config, group):
         with (output / "history.jsonl").open("w", encoding="utf-8") as history:
             for epoch in range(1, args.epochs + 1):
                 start = perf_counter()
-                lr = _learning_rate(epoch, args.epochs, cifar)
+                lr = recipe.learning_rate(epoch, args.epochs)
                 for param_group in optimizer.param_groups:
                     param_group["lr"] = lr
                 metrics = run_epoch(model, train, device, f"Train {epoch}/{args.epochs}", classes,
                                     optimizer=optimizer, scaler=scaler, channels_last=channels_last,
-                                    grad_clip=0.0 if cifar else 1.0)
+                                    grad_clip=recipe.grad_clip)
                 record = {"epoch": epoch, "lr": lr, "train/seconds": perf_counter() - start,
                           **{f"train/{key}": value for key, value in metrics.items()}}
                 line = f"Epoch {epoch}/{args.epochs} | Train Top-1 {metrics['top1']:.2f}%"
@@ -223,8 +213,8 @@ def train_variant(args, variant, output, config, group):
                     line += f" | Val Top-1 {scores['top1']:.2f}%"
                     if best is None or scores["top1"] > best["top1"]:
                         best = {"epoch": epoch, **scores}
-                        if not cifar:
-                            _save_checkpoint(checkpoint, model, epoch)
+                        if recipe.best_checkpoint:
+                            _save_checkpoint(checkpoint, model, epoch, config)
                 history.write(json.dumps(record) + "\n")
                 history.flush()
                 if log_run is not None:
@@ -232,16 +222,16 @@ def train_variant(args, variant, output, config, group):
                 print(line, flush=True)
 
         test_epoch = args.epochs
-        if cifar:
-            _save_checkpoint(checkpoint, model, test_epoch)
-        else:
+        if recipe.best_checkpoint:
             payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
             model.load_state_dict(payload["model_state"])
             test_epoch = payload["epoch"]
+        else:
+            _save_checkpoint(checkpoint, model, test_epoch, config)
         scores = run_epoch(model, test, device, "Final test", classes, channels_last=channels_last)
         scores["top1_error"] = 100 - scores["top1"]
         result = {"config": config, "test_epoch": test_epoch, "test": scores, "best_validation": best}
-        if args.experiment == "mobilenetv1":
+        if MODELS[variant].benchmark:
             result["benchmark"] = benchmark_inference(model, device, args.image_size, channels_last)
         if log_run is not None:
             log_run.log({f"test/{key}": value for key, value in scores.items()})
@@ -284,17 +274,21 @@ def main(argv=None):
     args = parse_args(argv)
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; enable a GPU or pass --device cpu.")
-    group = f"{args.dataset}_{args.experiment}_e{args.epochs}_seed{args.seed}"
+    group = f"{args.dataset}_{args.experiment or args.model}_e{args.epochs}_seed{args.seed}"
+    if args.recipe != DATASETS[args.dataset].recipe:
+        group += f"_{args.recipe}"
     output = args.output_dir / group
     # A single-variant launch and a whole-suite launch share completed results.
     config = {key: str(value) if isinstance(value, Path) else value
-              for key, value in vars(args).items() if key not in ("output_dir", "variant")}
-    variants = SUITES[args.experiment]
+              for key, value in vars(args).items() if key not in ("output_dir", "variant", "model")}
+    variants = SUITES[args.experiment] if args.experiment else (args.model,)
     for variant in (args.variant,) if args.variant else variants:
-        variant_config = dict(config, variant=variant)
+        variant_config = dict(config, model=variant, variant=variant)
         result_path = output / variant / "result.json"
         if result_path.is_file():
             saved = json.loads(result_path.read_text(encoding="utf-8"))["config"]
+            saved.setdefault("recipe", DATASETS[args.dataset].recipe)
+            saved.setdefault("model", saved.get("variant"))
             if any(saved.get(key) != value for key, value in variant_config.items()):
                 raise ValueError(f"Saved configuration differs in {result_path}. Choose another --output-dir.")
             print(f"Skip completed variant: {variant}", flush=True)
