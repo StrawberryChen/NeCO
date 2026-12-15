@@ -1,0 +1,129 @@
+"""Backbones used in the classification experiments."""
+
+from torch import nn
+from torchvision.models import resnet18
+
+from .layers import NeCOConv2d
+from .replace import replace_conv2d
+
+
+def standard_resnet18(num_classes, *, cifar=False):
+    model = resnet18(weights=None, num_classes=num_classes)
+    if cifar:
+        model.conv1 = nn.Conv2d(3, 64, 3, stride=1, padding=1, bias=False)
+        model.maxpool = nn.Identity()
+    return model
+
+
+def neco_resnet18(num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False):
+    """Replace the 16 residual-branch convolutions of standard ResNet18."""
+    model = standard_resnet18(num_classes, cifar=cifar)
+    paths = [
+        f"layer{stage}.{block}.conv{conv}"
+        for stage in range(1, 5)
+        for block in range(2)
+        for conv in (1, 2)
+    ]
+    replace_conv2d(model, paths, hidden_ratio=hidden_ratio, activation=activation,
+                   disable_soma_gate=disable_soma_gate)
+    return model
+
+
+class _OriginalNeCOBlock(nn.Module):
+    """Residual block used in the original DendriteNet10 experiments."""
+
+    def __init__(self, inputs, outputs, stride, downsample, **options):
+        super().__init__()
+        self.conv1 = NeCOConv2d(inputs, outputs, 3, stride=stride, padding=1, **options)
+        self.bn1 = nn.BatchNorm2d(outputs)
+        self.conv2 = NeCOConv2d(outputs, outputs, 3, padding=1, **options)
+        self.bn2 = nn.BatchNorm2d(outputs)
+        self.downsample = downsample
+
+    def forward(self, x):
+        response = self.bn1(self.conv1(x))
+        response = self.bn2(self.conv2(response))
+        residual = x if self.downsample is None else self.downsample(x)
+        return response + residual
+
+
+class OriginalNeCONet18(nn.Module):
+    """Original NeCONet18 architecture, with the DendriteNet10 parameter layout."""
+
+    def __init__(self, num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False):
+        super().__init__()
+        kernel, stride, padding = (3, 1, 1) if cifar else (7, 2, 3)
+        self.conv1 = nn.Conv2d(3, 64, kernel, stride=stride, padding=padding, bias=False)
+        self.bn1 = nn.BatchNorm2d(64)
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.Identity() if cifar else nn.MaxPool2d(3, stride=2, padding=1)
+
+        options = dict(hidden_ratio=hidden_ratio, activation=activation, disable_soma_gate=disable_soma_gate)
+        inputs = 64
+        for stage, outputs in enumerate((64, 128, 256, 512), start=1):
+            stride = 1 if stage == 1 else 2
+            downsample = None
+            if stride == 2:
+                downsample = nn.Sequential(
+                    nn.Conv2d(inputs, outputs, 1, stride=stride, bias=False),
+                    nn.BatchNorm2d(outputs),
+                )
+            setattr(self, f"layer{stage}", nn.Sequential(
+                _OriginalNeCOBlock(inputs, outputs, stride, downsample, **options),
+                _OriginalNeCOBlock(outputs, outputs, 1, None, **options),
+            ))
+            inputs = outputs
+
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        self.fc = nn.Linear(512, num_classes)
+        nn.init.trunc_normal_(self.fc.weight, std=0.02)
+        nn.init.zeros_(self.fc.bias)
+
+    def forward(self, x):
+        x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
+        for stage in (self.layer1, self.layer2, self.layer3, self.layer4):
+            x = stage(x)
+        return self.fc(self.avgpool(x).flatten(1))
+
+
+def _spatial_conv(channels, stride):
+    return nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=channels, bias=False)
+
+
+def _mobile_unit(inputs, outputs, stride, operator, hidden_ratio):
+    if operator == "conv":
+        transform = (
+            _spatial_conv(inputs, stride),
+            nn.BatchNorm2d(inputs),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(inputs, outputs, 1, bias=False),
+        )
+    elif operator == "bsconv-u":
+        transform = (nn.Conv2d(inputs, outputs, 1, bias=False), _spatial_conv(outputs, stride))
+    elif operator == "neco":
+        transform = (NeCOConv2d(inputs, outputs, 3, stride=stride, padding=1, hidden_ratio=hidden_ratio),)
+    else:
+        raise ValueError(f"Unsupported MobileNetV1 operator: {operator}")
+    return nn.Sequential(*transform, nn.BatchNorm2d(outputs), nn.ReLU(inplace=True))
+
+
+def mobilenet_v1(num_classes, *, cifar=False, operator="conv", hidden_ratio=0.5):
+    """Build the width-1.0 MobileNetV1 unit comparison."""
+    stem = nn.Sequential(
+        nn.BatchNorm2d(3),
+        nn.Conv2d(3, 32, 3, stride=1 if cifar else 2, padding=1, bias=False),
+        nn.BatchNorm2d(32),
+        nn.ReLU(inplace=True),
+    )
+    stages = ((64,), (128, 128), (256, 256), (512,) * 6, (1024, 1024))
+    strides = (1, 1, 2, 2, 2) if cifar else (1, 2, 2, 2, 2)
+    units = []
+    inputs = 32
+    for stride, channels in zip(strides, stages):
+        for index, outputs in enumerate(channels):
+            units.append(_mobile_unit(inputs, outputs, stride if index == 0 else 1, operator, hidden_ratio))
+            inputs = outputs
+    return nn.Sequential(
+        stem, nn.Sequential(*units), nn.AdaptiveAvgPool2d(1),
+        nn.Conv2d(inputs, num_classes, 1), nn.Flatten(1),
+    )

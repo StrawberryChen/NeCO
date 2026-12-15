@@ -1,0 +1,47 @@
+# NeCO
+
+NeCO is a PyTorch feature operator based on DendriteNet10. It projects an input into synaptic responses, maps them onto candidate dendritic paths, integrates each path spatially, and applies a learned somatic gate.
+
+## Local development
+
+Open this folder as a new PyCharm project. Select the project interpreter at `.venv/bin/python` on macOS or Linux.
+
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -e '.[experiments,wandb]'
+    python -m unittest discover -s tests -v
+
+The core operator requires PyTorch. Use a PyTorch and torchvision build suitable for your training hardware.
+
+## Replace a convolution
+
+    from torchvision.models import resnet18
+    from neco import replace_conv2d
+
+    model = resnet18(weights=None, num_classes=10)
+    replaced = replace_conv2d(model, ("layer2.0.conv1", "layer2.0.conv2"), hidden_ratio=2.0)
+    print(replaced)
+
+The replacement retains the convolution's channels, kernel size, stride, padding, dilation, and padding mode. Targets are explicit dotted paths to dense `nn.Conv2d` layers. Replacement initializes fresh NeCO weights. Apply it before creating the optimizer.
+
+## Classification experiments
+
+| Experiment | Variants |
+| --- | --- |
+| `resnet18-replacement` | Standard ResNet18 and ResNet18 with 16 residual-branch convolutions replaced by NeCO |
+| `neconet18-ablation` | Original NeCONet18 with ReLU or sigmoid, each with and without somatic gating |
+| `mobilenetv1` | MobileNetV1, BSConv-U MobileNetV1, and MobileNetV1 with whole units replaced by NeCO (`hidden_ratio=0.5`) |
+
+    python -m neco.train --dataset cifar10 --experiment resnet18-replacement
+    python -m neco.train --dataset flowers102 --experiment neconet18-ablation --amp
+    python -m neco.train --dataset flowers102 --experiment mobilenetv1 --amp
+
+CIFAR-10 uses a seeded, stratified 45,000/5,000 training/validation split, SGD, and learning-rate drops after epochs 100, 150, and 180. Flowers102 uses the official splits, 224×224 inputs, AdamW, five warmup epochs, and cosine decay. Both recipes default to 200 epochs with validation every five. CIFAR-10 tests the last checkpoint. Flowers102 tests the checkpoint with the highest validation Top-1 accuracy.
+
+Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run just one model. For a short local run, pass `--device cpu --epochs 1`.
+
+## Source layout
+
+- `src/neco/layers.py` and `src/neco/replace.py` contain the operator and replacement function.
+- `src/neco/models.py` contains the ResNet18 pair, original NeCONet18, and MobileNetV1 variants.
+- `src/neco/data.py` and `src/neco/train.py` contain the dataset recipes and experiment runner.
