@@ -99,11 +99,25 @@ class OriginalNeCONet18(nn.Module):
         return self.fc(self.avgpool(x).flatten(1))
 
 
+def _original_neco_initial_state(num_classes, *, cifar):
+    # Sample the reference state without advancing the RNG for the comparison model.
+    with torch.random.fork_rng(devices=[]):
+        return OriginalNeCONet18(num_classes, cifar=cifar).state_dict()
+
+
+def resnet18_original_init(num_classes, *, cifar=False):
+    """Initialize the layers shared with DendriteNet10 from the same seeded state."""
+    original_state = _original_neco_initial_state(num_classes, cifar=cifar)
+    model = standard_resnet18(num_classes, cifar=cifar)
+    state = model.state_dict()
+    state.update({name: value for name, value in original_state.items() if name in state})
+    model.load_state_dict(state, strict=True)
+    return model
+
+
 def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu=False):
     """Use DendriteNet10's initial weights with both external block ReLUs disabled."""
-    # Build with the experiment's seed, and restore the RNG before making the comparison model.
-    with torch.random.fork_rng(devices=[]):
-        initial_state = OriginalNeCONet18(num_classes, cifar=cifar).state_dict()
+    initial_state = _original_neco_initial_state(num_classes, cifar=cifar)
     model = neco_resnet18(num_classes, cifar=cifar, block_relu=False)
     model.load_state_dict(initial_state, strict=True)
     if dendrite_leaky_relu:
@@ -165,6 +179,7 @@ class ModelSpec:
 # Factories accept the class count and the stem choice from the dataset spec.
 MODELS = {
     "resnet18": ModelSpec(standard_resnet18),
+    "resnet18-original-init": ModelSpec(resnet18_original_init),
     "neco-resnet18": ModelSpec(neco_resnet18),
     "neco-resnet18-no-block-relu": ModelSpec(partial(neco_resnet18, block_relu=False)),
     "neco-resnet18-original-init": ModelSpec(neco_resnet18_original_init),

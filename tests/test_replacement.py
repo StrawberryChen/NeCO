@@ -137,6 +137,33 @@ class ReplacementTests(unittest.TestCase):
         handle.remove()
         torch.testing.assert_close(spatial_inputs[0], torch.where(candidate < 0, 0.1 * candidate, candidate))
 
+    def test_resnet18_original_init_matches_neco_on_shared_layers(self):
+        for classes, cifar in ((102, False), (10, True)):
+            with self.subTest(cifar=cifar):
+                torch.manual_seed(42)
+                standard = MODELS["resnet18"].build(classes, cifar=cifar)
+                standard_rng = torch.random.get_rng_state()
+
+                torch.manual_seed(42)
+                matched = MODELS["resnet18-original-init"].build(classes, cifar=cifar)
+                self.assertTrue(torch.equal(torch.random.get_rng_state(), standard_rng))
+                self.assertEqual(repr(matched), repr(standard))
+
+                torch.manual_seed(42)
+                neco = MODELS["neco-resnet18-original-init"].build(classes, cifar=cifar)
+                neco_state = neco.state_dict()
+                standard_state = standard.state_dict()
+                matched_state = matched.state_dict()
+                residual_convs = matched_state.keys() - neco_state.keys()
+                self.assertEqual(len(residual_convs), 16)
+                for name, value in matched_state.items():
+                    if name in residual_convs:
+                        self.assertRegex(name, r"^layer[1-4]\.[01]\.conv[12]\.weight$")
+                        self.assertTrue(torch.equal(value, standard_state[name]), name)
+                    else:
+                        self.assertTrue(torch.equal(value, neco_state[name]), name)
+                self.assertFalse(torch.equal(matched.fc.weight, standard.fc.weight))
+
     def test_model_factories(self):
         with torch.inference_mode():
             sample = torch.randn(1, 3, 32, 32)
