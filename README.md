@@ -44,6 +44,8 @@ Use `--model neco-resnet18-original-init-dendrite-leaky-relu` to test whether ne
 
 Compare `--model neco-resnet18-original-init-no-synapse-relu` with `--model neco-resnet18-original-init-dendrite-leaky-relu` at the same seed to isolate the first activation. The two learned projections, dendritic Leaky ReLU, and somatic gate are present in both variants. The ablation passes the synaptic projection through an identity before the second projection.
 
+Use `--model neco-resnet18-original-init-linear-dendrites` to remove the dendritic Leaky ReLU from `neco-resnet18-original-init-no-synapse-relu`. Use `--model neco-resnet18-original-init-linear-dendrites-no-gate` to additionally bypass the somatic gate and return the spatially integrated response directly. Both variants retain both learned projections and the same seeded initial state as the comparison model.
+
 ## Run a comparison
 
 | Experiment | Variants |

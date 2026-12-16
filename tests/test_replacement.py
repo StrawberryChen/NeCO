@@ -162,6 +162,37 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(operator.dendrite_act.negative_slope, 0.1)
             self.assertFalse(operator.disable_soma_gate)
 
+    def test_linear_dendrite_ablations_only_change_dendritic_activation_and_gate(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init-no-synapse-relu"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+        baseline_state = baseline.state_dict()
+        sample = torch.randn(1, 64, 8, 8)
+
+        for suffix, gate_disabled in (("", False), ("-no-gate", True)):
+            name = f"neco-resnet18-original-init-linear-dendrites{suffix}"
+            with self.subTest(model=name):
+                torch.manual_seed(42)
+                model = MODELS[name].build(102).eval()
+                self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+                self.assertEqual(baseline_state.keys(), model.state_dict().keys())
+                for parameter_name, value in model.state_dict().items():
+                    self.assertTrue(torch.equal(value, baseline_state[parameter_name]), parameter_name)
+
+                operators = [module for module in model.modules() if isinstance(module, NeCOConv2d)]
+                self.assertEqual(len(operators), 16)
+                for operator in operators:
+                    self.assertIsInstance(operator.synapse_act, nn.Identity)
+                    self.assertIsInstance(operator.dendrite_act, nn.Identity)
+                    self.assertEqual(operator.disable_soma_gate, gate_disabled)
+
+                operator = operators[0]
+                with torch.inference_mode():
+                    candidate = operator.neuron_synapse_weight(operator.synapse_proj(sample))
+                    integrated = operator.dendrite_spatial(candidate)
+                    expected = integrated if gate_disabled else integrated * integrated.sigmoid()
+                    torch.testing.assert_close(operator(sample), expected, rtol=0, atol=0)
+
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):
             with self.subTest(cifar=cifar):
