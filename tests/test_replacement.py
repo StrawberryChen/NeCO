@@ -137,6 +137,31 @@ class ReplacementTests(unittest.TestCase):
         handle.remove()
         torch.testing.assert_close(spatial_inputs[0], torch.where(candidate < 0, 0.1 * candidate, candidate))
 
+    def test_no_synapse_relu_ablation_only_changes_the_first_activation(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init-dendrite-leaky-relu"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+
+        torch.manual_seed(42)
+        variant = MODELS["neco-resnet18-original-init-no-synapse-relu"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+        baseline_state = baseline.state_dict()
+        self.assertEqual(baseline_state.keys(), variant.state_dict().keys())
+        for name, value in variant.state_dict().items():
+            self.assertTrue(torch.equal(value, baseline_state[name]), name)
+
+        baseline_modules = dict(baseline.named_modules())
+        variant_modules = dict(variant.named_modules())
+        self.assertEqual(baseline_modules.keys(), variant_modules.keys())
+        operators = {name: module for name, module in variant_modules.items() if isinstance(module, NeCOConv2d)}
+        self.assertEqual(len(operators), 16)
+        changed = {name for name, module in variant_modules.items() if type(module) is not type(baseline_modules[name])}
+        self.assertEqual(changed, {f"{name}.synapse_act" for name in operators})
+        for operator in operators.values():
+            self.assertIsInstance(operator.synapse_act, nn.Identity)
+            self.assertEqual(operator.dendrite_act.negative_slope, 0.1)
+            self.assertFalse(operator.disable_soma_gate)
+
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):
             with self.subTest(cifar=cifar):

@@ -127,6 +127,15 @@ def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu
     return model
 
 
+def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False):
+    """Remove the synaptic ReLU from the dendritic Leaky ReLU variant."""
+    model = neco_resnet18_original_init(num_classes, cifar=cifar, dendrite_leaky_relu=True)
+    for module in model.modules():
+        if isinstance(module, NeCOConv2d):
+            module.synapse_act = nn.Identity()
+    return model
+
+
 def _spatial_conv(channels, stride):
     return nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=channels, bias=False)
 
@@ -186,6 +195,7 @@ MODELS = {
     "neco-resnet18-original-init-dendrite-leaky-relu": ModelSpec(
         partial(neco_resnet18_original_init, dendrite_leaky_relu=True)
     ),
+    "neco-resnet18-original-init-no-synapse-relu": ModelSpec(neco_resnet18_original_init_no_synapse_relu),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),
     "sigmoid-gate": ModelSpec(partial(OriginalNeCONet18, activation="sigmoid")),

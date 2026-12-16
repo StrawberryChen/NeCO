@@ -42,6 +42,8 @@ Use `--model resnet18-original-init` to compare standard ResNet18 with the origi
 
 Use `--model neco-resnet18-original-init-dendrite-leaky-relu` to test whether negative dendritic candidates should reach spatial integration. Compare it with `neco-resnet18-original-init` at the same seed. The ablation uses Leaky ReLU with a fixed negative slope of 0.1 on the dendritic candidates and retains ReLU on the synaptic projection.
 
+Compare `--model neco-resnet18-original-init-no-synapse-relu` with `--model neco-resnet18-original-init-dendrite-leaky-relu` at the same seed to isolate the first activation. The two learned projections, dendritic Leaky ReLU, and somatic gate are present in both variants. The ablation passes the synaptic projection through an identity before the second projection.
+
 ## Run a comparison
 
 | Experiment | Variants |
