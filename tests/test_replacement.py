@@ -193,6 +193,39 @@ class ReplacementTests(unittest.TestCase):
                     expected = integrated if gate_disabled else integrated * integrated.sigmoid()
                     torch.testing.assert_close(operator(sample), expected, rtol=0, atol=0)
 
+    def test_silu_ablation_freezes_only_the_somatic_thresholds(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init-linear-dendrites"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+
+        torch.manual_seed(42)
+        control = MODELS["neco-resnet18-original-init-linear-dendrites-silu"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+        baseline_state = baseline.state_dict()
+        self.assertEqual(control.state_dict().keys(), baseline_state.keys())
+        for name, value in control.state_dict().items():
+            self.assertTrue(torch.equal(value, baseline_state[name]), name)
+
+        operators = [module for module in control.modules() if isinstance(module, NeCOConv2d)]
+        self.assertEqual(len(operators), 16)
+        self.assertTrue(all(not module.disable_soma_gate and module.soma_gate_scale == 1.0 for module in operators))
+        thresholds = [module.soma_theta for module in operators]
+        frozen = [parameter for parameter in control.parameters() if not parameter.requires_grad]
+        self.assertEqual({id(parameter) for parameter in frozen}, {id(theta) for theta in thresholds})
+
+        sample = torch.randn(2, 3, 32, 32)
+        with torch.inference_mode():
+            torch.testing.assert_close(control(sample), baseline(sample), rtol=0, atol=0)
+
+        control.train()
+        optimizer = torch.optim.AdamW(control.parameters())
+        control(sample).square().mean().backward()
+        optimizer.step()
+        for theta in thresholds:
+            self.assertIsNone(theta.grad)
+            self.assertEqual(torch.count_nonzero(theta).item(), 0)
+        self.assertGreater(torch.count_nonzero(control.fc.weight.grad).item(), 0)
+
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):
             with self.subTest(cifar=cifar):

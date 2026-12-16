@@ -136,13 +136,16 @@ def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False):
     return model
 
 
-def neco_resnet18_original_init_linear_dendrites(num_classes, *, cifar=False, disable_soma_gate=False):
+def neco_resnet18_original_init_linear_dendrites(
+    num_classes, *, cifar=False, disable_soma_gate=False, trainable_soma_theta=True,
+):
     """Keep both projections and spatial integration linear, with optional somatic gating."""
     model = neco_resnet18_original_init_no_synapse_relu(num_classes, cifar=cifar)
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
             module.dendrite_act = nn.Identity()
             module.disable_soma_gate = disable_soma_gate
+            module.soma_theta.requires_grad_(trainable_soma_theta)
     return model
 
 
@@ -209,6 +212,9 @@ MODELS = {
     "neco-resnet18-original-init-linear-dendrites": ModelSpec(neco_resnet18_original_init_linear_dendrites),
     "neco-resnet18-original-init-linear-dendrites-no-gate": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, disable_soma_gate=True)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-silu": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites, trainable_soma_theta=False)
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

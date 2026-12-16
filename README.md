@@ -46,6 +46,8 @@ Compare `--model neco-resnet18-original-init-no-synapse-relu` with `--model neco
 
 Use `--model neco-resnet18-original-init-linear-dendrites` to remove the dendritic Leaky ReLU from `neco-resnet18-original-init-no-synapse-relu`. Use `--model neco-resnet18-original-init-linear-dendrites-no-gate` to additionally bypass the somatic gate and return the spatially integrated response directly. Both variants retain both learned projections and the same seeded initial state as the comparison model.
 
+Compare `--model neco-resnet18-original-init-linear-dendrites-silu` with `--model neco-resnet18-original-init-linear-dendrites` at the same seed to isolate the learned somatic thresholds. The SiLU control keeps the gate and freezes each threshold at its initial value of zero. Both internal activation stages remain identities.
+
 ## Run a comparison
 
 | Experiment | Variants |
