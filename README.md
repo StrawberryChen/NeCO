@@ -34,6 +34,8 @@ Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102.
 
 For a local CPU run, pass `--device cpu --epochs 1`. The default device is CUDA. Run `python -m neco.train --help` to see registered models, datasets, and recipes.
 
+Use `--model neco-resnet18-no-block-relu` to remove the ReLU after the first batch normalization and the ReLU after residual addition in each ResNet18 block. With the same seed, both variants start from identical model weights.
+
 ## Run a comparison
 
 | Experiment | Variants |

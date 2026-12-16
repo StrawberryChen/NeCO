@@ -3,9 +3,10 @@ import unittest
 import torch
 from torch import nn
 from torchvision.models import resnet18
+from torchvision.models.resnet import BasicBlock
 
 from neco import NeCOConv2d, replace_conv2d
-from neco.models import OriginalNeCONet18, mobilenet_v1, neco_resnet18
+from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
 
 class ReplacementTests(unittest.TestCase):
@@ -55,6 +56,29 @@ class ReplacementTests(unittest.TestCase):
         self.assertIs(model.layer2[0], block)
         self.assertEqual(untouched, [block.bn1, block.bn2, block.relu, block.downsample, model.conv1, model.fc])
         self.assertTrue(all(isinstance(layer, NeCOConv2d) for layer in (block.conv1, block.conv2)))
+
+    def test_disabling_block_relu_preserves_seeded_initialization(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18"].build(102).eval()
+        torch.manual_seed(42)
+        ablation = MODELS["neco-resnet18-no-block-relu"].build(102).eval()
+
+        baseline_state = baseline.state_dict()
+        self.assertEqual(baseline_state.keys(), ablation.state_dict().keys())
+        for name, value in ablation.state_dict().items():
+            self.assertTrue(torch.equal(value, baseline_state[name]), name)
+
+        blocks = [module for module in ablation.modules() if isinstance(module, BasicBlock)]
+        self.assertEqual(len(blocks), 8)
+        self.assertTrue(all(isinstance(block.relu, nn.Identity) for block in blocks))
+        self.assertIsInstance(ablation.relu, nn.ReLU)
+        self.assertTrue(all(isinstance(block.conv1.synapse_act, nn.ReLU) and
+                            not block.conv1.disable_soma_gate for block in blocks))
+
+        sample = torch.randn(1, 3, 32, 32)
+        with torch.inference_mode():
+            self.assertEqual(ablation(sample).shape, (1, 102))
+            self.assertFalse(torch.equal(ablation(sample), baseline(sample)))
 
     def test_model_factories(self):
         with torch.inference_mode():

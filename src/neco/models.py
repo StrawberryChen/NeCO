@@ -6,6 +6,7 @@ from typing import Callable
 
 from torch import nn
 from torchvision.models import resnet18
+from torchvision.models.resnet import BasicBlock
 
 from .layers import NeCOConv2d
 from .replace import replace_conv2d
@@ -19,7 +20,9 @@ def standard_resnet18(num_classes, *, cifar=False):
     return model
 
 
-def neco_resnet18(num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False):
+def neco_resnet18(
+    num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False, block_relu=True,
+):
     """Replace the 16 residual-branch convolutions of standard ResNet18."""
     model = standard_resnet18(num_classes, cifar=cifar)
     paths = [
@@ -30,6 +33,11 @@ def neco_resnet18(num_classes, *, cifar=False, hidden_ratio=2.0, activation="rel
     ]
     replace_conv2d(model, paths, hidden_ratio=hidden_ratio, activation=activation,
                    disable_soma_gate=disable_soma_gate)
+    if not block_relu:
+        for module in model.modules():
+            if isinstance(module, BasicBlock):
+                # Torchvision's BasicBlock calls this module after bn1 and after the residual addition.
+                module.relu = nn.Identity()
     return model
 
 
@@ -143,6 +151,7 @@ class ModelSpec:
 MODELS = {
     "resnet18": ModelSpec(standard_resnet18),
     "neco-resnet18": ModelSpec(neco_resnet18),
+    "neco-resnet18-no-block-relu": ModelSpec(partial(neco_resnet18, block_relu=False)),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),
     "sigmoid-gate": ModelSpec(partial(OriginalNeCONet18, activation="sigmoid")),
