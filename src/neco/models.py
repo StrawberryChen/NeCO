@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Callable
 
+import torch
 from torch import nn
 from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
@@ -98,6 +99,16 @@ class OriginalNeCONet18(nn.Module):
         return self.fc(self.avgpool(x).flatten(1))
 
 
+def neco_resnet18_original_init(num_classes, *, cifar=False):
+    """Use DendriteNet10's initial weights with both external block ReLUs disabled."""
+    # Build with the experiment's seed, and restore the RNG before making the comparison model.
+    with torch.random.fork_rng(devices=[]):
+        initial_state = OriginalNeCONet18(num_classes, cifar=cifar).state_dict()
+    model = neco_resnet18(num_classes, cifar=cifar, block_relu=False)
+    model.load_state_dict(initial_state, strict=True)
+    return model
+
+
 def _spatial_conv(channels, stride):
     return nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=channels, bias=False)
 
@@ -152,6 +163,7 @@ MODELS = {
     "resnet18": ModelSpec(standard_resnet18),
     "neco-resnet18": ModelSpec(neco_resnet18),
     "neco-resnet18-no-block-relu": ModelSpec(partial(neco_resnet18, block_relu=False)),
+    "neco-resnet18-original-init": ModelSpec(neco_resnet18_original_init),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),
     "sigmoid-gate": ModelSpec(partial(OriginalNeCONet18, activation="sigmoid")),

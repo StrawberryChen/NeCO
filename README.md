@@ -36,6 +36,8 @@ For a local CPU run, pass `--device cpu --epochs 1`. The default device is CUDA.
 
 Use `--model neco-resnet18-no-block-relu` to remove the ReLU after the first batch normalization and the ReLU after residual addition in each ResNet18 block. With the same seed, both variants start from identical model weights.
 
+For the initialization comparison, run `neco-resnet18-no-block-relu` and `neco-resnet18-original-init` at the same seed. The latter constructs the same model and loads the fresh initial state of DendriteNet10 before training.
+
 ## Run a comparison
 
 | Experiment | Variants |

@@ -80,6 +80,29 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(ablation(sample).shape, (1, 102))
             self.assertFalse(torch.equal(ablation(sample), baseline(sample)))
 
+    def test_original_initialization_uses_the_same_forward_and_rng_as_the_ablation(self):
+        torch.manual_seed(42)
+        original = OriginalNeCONet18(102).eval()
+
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-no-block-relu"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+
+        torch.manual_seed(42)
+        ablation = MODELS["neco-resnet18-original-init"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+        self.assertEqual(repr(baseline), repr(ablation))
+
+        legacy_state = original.state_dict()
+        self.assertEqual(legacy_state.keys(), ablation.state_dict().keys())
+        for name, value in ablation.state_dict().items():
+            self.assertTrue(torch.equal(value, legacy_state[name]), name)
+        self.assertFalse(torch.equal(baseline.fc.weight, ablation.fc.weight))
+
+        with torch.inference_mode():
+            sample = torch.randn(1, 3, 32, 32)
+            self.assertTrue(torch.equal(ablation(sample), original(sample)))
+
     def test_model_factories(self):
         with torch.inference_mode():
             sample = torch.randn(1, 3, 32, 32)
