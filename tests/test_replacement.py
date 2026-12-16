@@ -103,6 +103,40 @@ class ReplacementTests(unittest.TestCase):
             sample = torch.randn(1, 3, 32, 32)
             self.assertTrue(torch.equal(ablation(sample), original(sample)))
 
+    def test_leaky_dendrite_ablation_only_changes_the_second_activation(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+
+        torch.manual_seed(42)
+        variant = MODELS["neco-resnet18-original-init-dendrite-leaky-relu"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+        baseline_state = baseline.state_dict()
+        self.assertEqual(baseline_state.keys(), variant.state_dict().keys())
+        for name, value in variant.state_dict().items():
+            self.assertTrue(torch.equal(value, baseline_state[name]), name)
+
+        operators = [module for module in variant.modules() if isinstance(module, NeCOConv2d)]
+        self.assertEqual(len(operators), 16)
+        for operator in operators:
+            self.assertIsInstance(operator.synapse_act, nn.ReLU)
+            self.assertIsInstance(operator.dendrite_act, nn.LeakyReLU)
+            self.assertEqual(operator.dendrite_act.negative_slope, 0.1)
+            self.assertFalse(operator.disable_soma_gate)
+
+        operator = operators[0]
+        sample = torch.randn(1, operator.synapse_proj.in_channels, 8, 8)
+        spatial_inputs = []
+        handle = operator.dendrite_spatial.register_forward_pre_hook(
+            lambda _, args: spatial_inputs.append(args[0].clone())
+        )
+        with torch.inference_mode():
+            candidate = operator.neuron_synapse_weight(operator.synapse_proj(sample).relu())
+            self.assertTrue((candidate < 0).any().item())
+            operator(sample)
+        handle.remove()
+        torch.testing.assert_close(spatial_inputs[0], torch.where(candidate < 0, 0.1 * candidate, candidate))
+
     def test_model_factories(self):
         with torch.inference_mode():
             sample = torch.randn(1, 3, 32, 32)

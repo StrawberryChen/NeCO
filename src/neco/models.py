@@ -99,13 +99,17 @@ class OriginalNeCONet18(nn.Module):
         return self.fc(self.avgpool(x).flatten(1))
 
 
-def neco_resnet18_original_init(num_classes, *, cifar=False):
+def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu=False):
     """Use DendriteNet10's initial weights with both external block ReLUs disabled."""
     # Build with the experiment's seed, and restore the RNG before making the comparison model.
     with torch.random.fork_rng(devices=[]):
         initial_state = OriginalNeCONet18(num_classes, cifar=cifar).state_dict()
     model = neco_resnet18(num_classes, cifar=cifar, block_relu=False)
     model.load_state_dict(initial_state, strict=True)
+    if dendrite_leaky_relu:
+        for module in model.modules():
+            if isinstance(module, NeCOConv2d):
+                module.dendrite_act = nn.LeakyReLU(negative_slope=0.1, inplace=True)
     return model
 
 
@@ -164,6 +168,9 @@ MODELS = {
     "neco-resnet18": ModelSpec(neco_resnet18),
     "neco-resnet18-no-block-relu": ModelSpec(partial(neco_resnet18, block_relu=False)),
     "neco-resnet18-original-init": ModelSpec(neco_resnet18_original_init),
+    "neco-resnet18-original-init-dendrite-leaky-relu": ModelSpec(
+        partial(neco_resnet18_original_init, dendrite_leaky_relu=True)
+    ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),
     "sigmoid-gate": ModelSpec(partial(OriginalNeCONet18, activation="sigmoid")),

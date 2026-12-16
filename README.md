@@ -38,6 +38,8 @@ Use `--model neco-resnet18-no-block-relu` to remove the ReLU after the first bat
 
 For the initialization comparison, run `neco-resnet18-no-block-relu` and `neco-resnet18-original-init` at the same seed. The latter constructs the same model and loads the fresh initial state of DendriteNet10 before training.
 
+Use `--model neco-resnet18-original-init-dendrite-leaky-relu` to test whether negative dendritic candidates should reach spatial integration. Compare it with `neco-resnet18-original-init` at the same seed. The ablation uses Leaky ReLU with a fixed negative slope of 0.1 on the dendritic candidates and retains ReLU on the synaptic projection.
+
 ## Run a comparison
 
 | Experiment | Variants |

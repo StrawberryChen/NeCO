@@ -34,6 +34,7 @@ class NeCOConv2d(nn.Module):
         hidden_channels = int(in_channels * hidden_ratio)
         self.synapse_proj = nn.Conv2d(in_channels, hidden_channels, 1, bias=True)
         self.synapse_act = activations[activation]
+        self.dendrite_act = None
         self.neuron_synapse_weight = nn.Conv2d(hidden_channels, out_channels, 1, bias=bias)
         self.dendrite_spatial = nn.Conv2d(
             out_channels, out_channels, kernel_size, stride=stride, padding=padding, dilation=dilation,
@@ -45,7 +46,8 @@ class NeCOConv2d(nn.Module):
 
     def forward(self, x):
         synaptic = self.synapse_act(self.synapse_proj(x))
-        dendrites = self.synapse_act(self.neuron_synapse_weight(synaptic))
+        dendrite_act = self.synapse_act if self.dendrite_act is None else self.dendrite_act
+        dendrites = dendrite_act(self.neuron_synapse_weight(synaptic))
         integrated = self.dendrite_spatial(dendrites)
         if self.disable_soma_gate:
             return integrated
