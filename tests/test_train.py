@@ -2,10 +2,12 @@ import contextlib
 import csv
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -15,7 +17,7 @@ from neco.data import DATASETS, DatasetSpec
 from neco.layers import NeCOConv2d
 from neco.models import MODELS, ModelSpec
 from neco.recipes import RECIPES
-from neco.train import build_model, main, parse_args
+from neco.train import build_model, main, parse_args, run_epoch
 
 
 class TrainEntryPointTests(unittest.TestCase):
@@ -53,11 +55,20 @@ class TrainEntryPointTests(unittest.TestCase):
         def factory(num_classes, *, cifar):
             return nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, num_classes))
 
+        class Summary:
+            def __init__(self):
+                self.values = {}
+
+            def update(self, values):
+                self.values.update(values)
+
+        run = Mock(summary=Summary())
+        wandb = SimpleNamespace(init=Mock(return_value=run))
         fake_data = DatasetSpec(splits, num_classes=2, image_size=8, recipe="flowers-adamw")
-        with tempfile.TemporaryDirectory() as directory, \
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {"wandb": wandb}), \
                 patch.dict(DATASETS, {"sample-data": fake_data}), patch.dict(MODELS, {"sample-model": ModelSpec(factory)}):
             cli = ["--dataset", "sample-data", "--model", "sample-model", "--epochs", "1",
-                   "--device", "cpu", "--workers", "0", "--output-dir", directory]
+                   "--device", "cpu", "--workers", "0", "--output-dir", directory, "--wandb-mode", "offline"]
             stream = io.StringIO()
             with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
                 main(cli)
@@ -68,7 +79,21 @@ class TrainEntryPointTests(unittest.TestCase):
             self.assertEqual(result["config"]["model"], "sample-model")
             self.assertEqual(result["config"]["recipe"], "flowers-adamw")
             self.assertEqual(result["test_epoch"], 1)
-            self.assertTrue((output / "sample-model" / "best.pth").is_file())
+            self.assertEqual(run.summary.values["test_top1"], result["test"]["top1"])
+            self.assertEqual(run.summary.values["best_val_epoch"], 1)
+            checkpoint = output / "sample-model" / "best.pth"
+            self.assertTrue(checkpoint.is_file())
+
+            result_path = output / "sample-model" / "result.json"
+            result_path.unlink()
+            (output / "summary.csv").unlink()
+            with patch("neco.train.run_epoch", wraps=run_epoch) as checked_epoch:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    main(["--evaluate-checkpoint", str(checkpoint), "--device", "cpu"])
+            checked_epoch.assert_called_once()
+            self.assertEqual(checked_epoch.call_args.args[3], "Final test")
+            self.assertEqual(json.loads(result_path.read_text()), result)
+            wandb.init.assert_called_once()
             with (output / "summary.csv").open() as summary:
                 self.assertEqual([row["variant"] for row in csv.DictReader(summary)], ["sample-model"])
 

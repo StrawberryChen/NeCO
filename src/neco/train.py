@@ -37,7 +37,9 @@ def parse_args(argv=None):
     selection.add_argument("--experiment", choices=SUITES, help="Train a preset comparison instead.")
     parser.add_argument("--variant", help="Train one member of a comparison selected with --experiment.")
     parser.add_argument("--recipe", choices=RECIPES, help="Use a training recipe other than the dataset default.")
-    parser.add_argument("--data-root", type=Path, default=Path("data"))
+    parser.add_argument("--data-root", type=Path)
+    parser.add_argument("--evaluate-checkpoint", type=Path,
+                        help="Recover test results from a completed training run's checkpoint.")
     parser.add_argument("--output-dir", type=Path, default=Path("runs"))
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=5)
@@ -51,6 +53,9 @@ def parse_args(argv=None):
     parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="disabled")
     parser.add_argument("--project", default="neco-vision")
     args = parser.parse_args(argv)
+    if args.evaluate_checkpoint is not None:
+        return args
+    args.data_root = args.data_root or Path("data")
     if args.variant:
         if args.model:
             parser.error("Choose --model or --variant, not both.")
@@ -165,6 +170,55 @@ def _save_checkpoint(path, model, epoch, config):
     temporary.replace(path)
 
 
+def _test_result(model, test, device, config, best, test_epoch):
+    recipe = RECIPES[config["recipe"]]
+    channels_last = recipe.channels_last and device.type == "cuda"
+    classes = DATASETS[config["dataset"]].num_classes
+    scores = run_epoch(model, test, device, "Final test", classes, channels_last=channels_last)
+    scores["top1_error"] = 100 - scores["top1"]
+    result = {"config": config, "test_epoch": test_epoch, "test": scores, "best_validation": best}
+    if MODELS[config["variant"]].benchmark:
+        result["benchmark"] = benchmark_inference(model, device, config["image_size"], channels_last)
+    return result
+
+
+def _save_result(output, result):
+    temporary = output / "result.tmp"
+    temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(output / "result.json")
+    print(f"{result['config']['variant']} | Test Top-1 {result['test']['top1']:.2f}% "
+          f"at epoch {result['test_epoch']}", flush=True)
+
+
+def evaluate_checkpoint(checkpoint, device, data_root=None):
+    """Recreate local results from the weights and history of a completed run."""
+    output = checkpoint.parent
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    config = payload["config"]
+    recipe = RECIPES[config["recipe"]]
+    with (output / "history.jsonl").open(encoding="utf-8") as history:
+        records = [json.loads(line) for line in history]
+    if not records or records[-1]["epoch"] != config["epochs"]:
+        raise ValueError("Training history does not contain the final epoch.")
+    best_record = max((row for row in records if "val/top1" in row), key=lambda row: row["val/top1"])
+    best = {"epoch": best_record["epoch"], **{
+        key.removeprefix("val/"): value for key, value in best_record.items() if key.startswith("val/")
+    }}
+    expected_epoch = best["epoch"] if recipe.best_checkpoint else config["epochs"]
+    if payload["epoch"] != expected_epoch:
+        raise ValueError(f"Expected the checkpoint from epoch {expected_epoch}, found epoch {payload['epoch']}.")
+
+    args = argparse.Namespace(**{**config, "device": device.type, "data_root": data_root or config["data_root"]})
+    _, _, test = build_loaders(args)
+    variant = config["variant"]
+    model = build_model(args, variant).to(device)
+    if recipe.channels_last and device.type == "cuda":
+        model = model.to(memory_format=torch.channels_last)
+    model.load_state_dict(payload["model_state"])
+    _save_result(output, _test_result(model, test, device, config, best, expected_epoch))
+    _write_summary(output.parent, SUITES.get(config["experiment"], (variant,)))
+
+
 def train_variant(args, variant, output, config, group):
     output.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
@@ -228,20 +282,19 @@ def train_variant(args, variant, output, config, group):
             test_epoch = payload["epoch"]
         else:
             _save_checkpoint(checkpoint, model, test_epoch, config)
-        scores = run_epoch(model, test, device, "Final test", classes, channels_last=channels_last)
-        scores["top1_error"] = 100 - scores["top1"]
-        result = {"config": config, "test_epoch": test_epoch, "test": scores, "best_validation": best}
-        if MODELS[variant].benchmark:
-            result["benchmark"] = benchmark_inference(model, device, args.image_size, channels_last)
+        result = _test_result(model, test, device, config, best, test_epoch)
+        _save_result(output, result)
         if log_run is not None:
+            scores = result["test"]
             log_run.log({f"test/{key}": value for key, value in scores.items()})
-            log_run.summary.update(test_top1=scores["top1"], test_top5=scores["top5"], test_epoch=test_epoch,
-                                   best_val_top1=best["top1"], best_val_epoch=best["epoch"],
-                                   **result.get("benchmark", {}))
-        temporary = output / "result.tmp"
-        temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(output / "result.json")
-        print(f"{variant} | Test Top-1 {scores['top1']:.2f}% at epoch {test_epoch}", flush=True)
+            log_run.summary.update({
+                "test_top1": scores["top1"],
+                "test_top5": scores["top5"],
+                "test_epoch": test_epoch,
+                "best_val_top1": best["top1"],
+                "best_val_epoch": best["epoch"],
+                **result.get("benchmark", {}),
+            })
     finally:
         if log_run is not None:
             log_run.finish()
@@ -274,13 +327,16 @@ def main(argv=None):
     args = parse_args(argv)
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; enable a GPU or pass --device cpu.")
+    if args.evaluate_checkpoint is not None:
+        evaluate_checkpoint(args.evaluate_checkpoint, torch.device(args.device), args.data_root)
+        return
     group = f"{args.dataset}_{args.experiment or args.model}_e{args.epochs}_seed{args.seed}"
     if args.recipe != DATASETS[args.dataset].recipe:
         group += f"_{args.recipe}"
     output = args.output_dir / group
     # A single-variant launch and a whole-suite launch share completed results.
     config = {key: str(value) if isinstance(value, Path) else value
-              for key, value in vars(args).items() if key not in ("output_dir", "variant", "model")}
+              for key, value in vars(args).items() if key not in ("output_dir", "variant", "model", "evaluate_checkpoint")}
     variants = SUITES[args.experiment] if args.experiment else (args.model,)
     for variant in (args.variant,) if args.variant else variants:
         variant_config = dict(config, model=variant, variant=variant)

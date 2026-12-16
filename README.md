@@ -50,6 +50,8 @@ CIFAR-10 uses a seeded, stratified 45,000/5,000 training/validation split, SGD, 
 
 Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison.
 
+To regenerate local test metrics for a completed run, pass `--evaluate-checkpoint` and the saved `best.pth` or `final.pth` path. The command reads the configuration and validation history from the run directory and evaluates the saved weights.
+
 ## Source layout
 
 - `src/neco/layers.py` and `src/neco/replace.py` contain the operator and replacement function.
