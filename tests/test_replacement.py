@@ -226,6 +226,40 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(torch.count_nonzero(theta).item(), 0)
         self.assertGreater(torch.count_nonzero(control.fc.weight.grad).item(), 0)
 
+    def test_softmax_ablation_only_changes_the_somatic_gate_function(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init-linear-dendrites"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS["neco-resnet18-original-init-linear-dendrites-softmax"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+        baseline_state = baseline.state_dict()
+        self.assertEqual(baseline_state.keys(), model.state_dict().keys())
+        for name, value in model.state_dict().items():
+            self.assertTrue(torch.equal(value, baseline_state[name]), name)
+
+        baseline_modules = dict(baseline.named_modules())
+        modules = dict(model.named_modules())
+        self.assertEqual(modules.keys(), baseline_modules.keys())
+        operators = {name: layer for name, layer in modules.items() if isinstance(layer, NeCOConv2d)}
+        self.assertEqual(len(operators), 16)
+        changed = {name for name, module in modules.items() if type(module) is not type(baseline_modules[name])}
+        self.assertEqual(changed, {f"{name}.soma_gate" for name in operators})
+        for operator in operators.values():
+            self.assertIsInstance(operator.soma_gate, nn.Softmax)
+            self.assertEqual(operator.soma_gate.dim, 1)
+            self.assertFalse(operator.disable_soma_gate)
+            self.assertTrue(operator.soma_theta.requires_grad)
+
+        operator = operators["layer1.0.conv1"]
+        with torch.inference_mode():
+            operator.soma_theta.copy_(torch.linspace(-0.5, 0.5, 64))
+            sample = torch.randn(2, 64, 8, 8)
+            dendrites = operator.neuron_synapse_weight(operator.synapse_proj(sample))
+            integrated = operator.dendrite_spatial(dendrites)
+            weights = (integrated - operator.soma_theta.view(1, -1, 1, 1)).softmax(dim=1)
+            torch.testing.assert_close(operator(sample), weights * integrated, rtol=0, atol=0)
+
     def test_fused_dendrites_start_with_the_same_effective_mapping(self):
         torch.manual_seed(42)
         baseline = MODELS["neco-resnet18-original-init-linear-dendrites"].build(102).eval()

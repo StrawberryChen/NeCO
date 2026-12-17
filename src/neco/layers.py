@@ -42,6 +42,7 @@ class NeCOConv2d(nn.Module):
         )
         self.soma_theta = nn.Parameter(torch.zeros(out_channels))
         self.soma_gate_scale = soma_gate_scale
+        self.soma_gate = nn.Sigmoid()
         self.disable_soma_gate = disable_soma_gate
 
     def forward(self, x):
@@ -52,5 +53,5 @@ class NeCOConv2d(nn.Module):
         if self.disable_soma_gate:
             return integrated
         threshold = self.soma_theta.view(1, -1, 1, 1)
-        gate = torch.sigmoid(self.soma_gate_scale * (integrated - threshold))
+        gate = self.soma_gate(self.soma_gate_scale * (integrated - threshold))
         return gate * integrated

@@ -137,7 +137,7 @@ def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False):
 
 
 def neco_resnet18_original_init_linear_dendrites(
-    num_classes, *, cifar=False, disable_soma_gate=False, trainable_soma_theta=True,
+    num_classes, *, cifar=False, disable_soma_gate=False, trainable_soma_theta=True, softmax_soma_gate=False,
 ):
     """Keep both projections and spatial integration linear, with optional somatic gating."""
     model = neco_resnet18_original_init_no_synapse_relu(num_classes, cifar=cifar)
@@ -146,6 +146,8 @@ def neco_resnet18_original_init_linear_dendrites(
             module.dendrite_act = nn.Identity()
             module.disable_soma_gate = disable_soma_gate
             module.soma_theta.requires_grad_(trainable_soma_theta)
+            if softmax_soma_gate:
+                module.soma_gate = nn.Softmax(dim=1)
     return model
 
 
@@ -237,6 +239,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-silu": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, trainable_soma_theta=False)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-softmax": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites, softmax_soma_gate=True)
     ),
     "neco-resnet18-original-init-linear-dendrites-fused": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused
