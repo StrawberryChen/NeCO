@@ -149,6 +149,28 @@ def neco_resnet18_original_init_linear_dendrites(
     return model
 
 
+def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False):
+    """Train one channel projection from the baseline's composed initial weights."""
+    model = neco_resnet18_original_init_linear_dendrites(num_classes, cifar=cifar)
+    # Allocating the new convolutions should not change the RNG state after model construction.
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        for module in model.modules():
+            if isinstance(module, NeCOConv2d):
+                first = module.synapse_proj
+                second = module.neuron_synapse_weight
+                first_weights = first.weight[:, :, 0, 0]
+                second_weights = second.weight[:, :, 0, 0]
+                projection = nn.Conv2d(first.in_channels, second.out_channels, 1, bias=True,
+                                       device=first.weight.device, dtype=first.weight.dtype)
+                projection.weight[:, :, 0, 0].copy_(second_weights @ first_weights)
+                projection.bias.copy_(second_weights @ first.bias)
+                if second.bias is not None:
+                    projection.bias.add_(second.bias)
+                module.synapse_proj = nn.Identity()
+                module.neuron_synapse_weight = projection
+    return model
+
+
 def _spatial_conv(channels, stride):
     return nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=channels, bias=False)
 
@@ -215,6 +237,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-silu": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, trainable_soma_theta=False)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused": ModelSpec(
+        neco_resnet18_original_init_linear_dendrites_fused
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

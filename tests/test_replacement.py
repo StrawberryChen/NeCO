@@ -226,6 +226,35 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(torch.count_nonzero(theta).item(), 0)
         self.assertGreater(torch.count_nonzero(control.fc.weight.grad).item(), 0)
 
+    def test_fused_dendrites_start_with_the_same_effective_mapping(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init-linear-dendrites"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+
+        torch.manual_seed(42)
+        fused = MODELS["neco-resnet18-original-init-linear-dendrites-fused"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+        self.assertEqual(sum(p.numel() for p in fused.parameters()), 1_506_214)
+
+        baseline_modules = dict(baseline.named_modules())
+        operators = {name: layer for name, layer in fused.named_modules() if isinstance(layer, NeCOConv2d)}
+        self.assertEqual(len(operators), 16)
+        with torch.inference_mode():
+            for path, operator in operators.items():
+                reference = baseline_modules[path]
+                inputs = torch.randn(1, reference.synapse_proj.in_channels, 8, 8)
+                expected = reference.neuron_synapse_weight(reference.synapse_proj(inputs))
+                self.assertIsInstance(operator.synapse_proj, nn.Identity)
+                torch.testing.assert_close(operator.neuron_synapse_weight(inputs), expected)
+                torch.testing.assert_close(operator.dendrite_spatial.weight, reference.dendrite_spatial.weight,
+                                           rtol=0, atol=0)
+                self.assertFalse(operator.disable_soma_gate)
+                self.assertTrue(operator.soma_theta.requires_grad)
+                self.assertTrue(torch.equal(operator.soma_theta, reference.soma_theta))
+
+            images = torch.randn(2, 3, 224, 224)
+            torch.testing.assert_close(fused(images), baseline(images))
+
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):
             with self.subTest(cifar=cifar):

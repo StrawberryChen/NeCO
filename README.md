@@ -48,6 +48,8 @@ Use `--model neco-resnet18-original-init-linear-dendrites` to remove the dendrit
 
 Compare `--model neco-resnet18-original-init-linear-dendrites-silu` with `--model neco-resnet18-original-init-linear-dendrites` at the same seed to isolate the learned somatic thresholds. The SiLU control keeps the gate and freezes each threshold at its initial value of zero. Both internal activation stages remain identities.
 
+Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--model neco-resnet18-original-init-linear-dendrites` at the same seed to isolate training with one projection versus two. The fused model composes the two initial affine maps before training and keeps the trainable somatic gate. The models start with the same effective mapping up to floating-point rounding.
+
 ## Run a comparison
 
 | Experiment | Variants |
