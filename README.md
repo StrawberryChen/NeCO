@@ -50,6 +50,8 @@ Compare `--model neco-resnet18-original-init-linear-dendrites-silu` with `--mode
 
 Compare `--model neco-resnet18-original-init-linear-dendrites-softmax` with `--model neco-resnet18-original-init-linear-dendrites` at the same seed to test channel-wise softmax gating. Both variants use the same learnable per-channel shifts and multiply the gate by the spatially integrated response. The softmax weights sum to one across channels at each spatial position.
 
+Compare `--model neco-resnet18-original-init-linear-dendrites-softmax-block-relu` with `--model neco-resnet18-original-init-linear-dendrites-softmax` at the same seed to test the ResNet18 block ReLUs with softmax gating. This restores ReLU after the first batch normalization and after residual addition in each block.
+
 Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--model neco-resnet18-original-init-linear-dendrites` at the same seed to isolate training with one projection versus two. The fused model composes the two initial affine maps before training and keeps the trainable somatic gate. The models start with the same effective mapping up to floating-point rounding.
 
 ## Run a comparison

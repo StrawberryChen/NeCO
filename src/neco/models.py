@@ -115,10 +115,10 @@ def resnet18_original_init(num_classes, *, cifar=False):
     return model
 
 
-def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu=False):
-    """Use DendriteNet10's initial weights with both external block ReLUs disabled."""
+def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu=False, block_relu=False):
+    """Use DendriteNet10's initial weights in the replacement backbone."""
     initial_state = _original_neco_initial_state(num_classes, cifar=cifar)
-    model = neco_resnet18(num_classes, cifar=cifar, block_relu=False)
+    model = neco_resnet18(num_classes, cifar=cifar, block_relu=block_relu)
     model.load_state_dict(initial_state, strict=True)
     if dendrite_leaky_relu:
         for module in model.modules():
@@ -127,9 +127,9 @@ def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu
     return model
 
 
-def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False):
+def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False, block_relu=False):
     """Remove the synaptic ReLU from the dendritic Leaky ReLU variant."""
-    model = neco_resnet18_original_init(num_classes, cifar=cifar, dendrite_leaky_relu=True)
+    model = neco_resnet18_original_init(num_classes, cifar=cifar, dendrite_leaky_relu=True, block_relu=block_relu)
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
             module.synapse_act = nn.Identity()
@@ -137,10 +137,11 @@ def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False):
 
 
 def neco_resnet18_original_init_linear_dendrites(
-    num_classes, *, cifar=False, disable_soma_gate=False, trainable_soma_theta=True, softmax_soma_gate=False,
+    num_classes, *, cifar=False, disable_soma_gate=False, trainable_soma_theta=True,
+    softmax_soma_gate=False, block_relu=False,
 ):
     """Keep both projections and spatial integration linear, with optional somatic gating."""
-    model = neco_resnet18_original_init_no_synapse_relu(num_classes, cifar=cifar)
+    model = neco_resnet18_original_init_no_synapse_relu(num_classes, cifar=cifar, block_relu=block_relu)
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
             module.dendrite_act = nn.Identity()
@@ -242,6 +243,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-softmax": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, softmax_soma_gate=True)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-softmax-block-relu": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites, softmax_soma_gate=True, block_relu=True)
     ),
     "neco-resnet18-original-init-linear-dendrites-fused": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused

@@ -260,6 +260,30 @@ class ReplacementTests(unittest.TestCase):
             weights = (integrated - operator.soma_theta.view(1, -1, 1, 1)).softmax(dim=1)
             torch.testing.assert_close(operator(sample), weights * integrated, rtol=0, atol=0)
 
+    def test_softmax_block_relu_only_restores_resnet_block_activations(self):
+        model_name = "neco-resnet18-original-init-linear-dendrites-softmax"
+        torch.manual_seed(42)
+        baseline = MODELS[model_name].build(102).eval()
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        variant = MODELS[f"{model_name}-block-relu"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
+        baseline_state = baseline.state_dict()
+        self.assertEqual(baseline_state.keys(), variant.state_dict().keys())
+        for name, value in variant.state_dict().items():
+            self.assertTrue(torch.equal(value, baseline_state[name]), name)
+
+        baseline_modules = dict(baseline.named_modules())
+        variant_modules = dict(variant.named_modules())
+        self.assertEqual(baseline_modules.keys(), variant_modules.keys())
+        blocks = {name: block for name, block in variant_modules.items() if isinstance(block, BasicBlock)}
+        self.assertEqual(len(blocks), 8)
+        changed = {name for name, module in variant_modules.items() if type(module) is not type(baseline_modules[name])}
+        self.assertEqual(changed, {f"{name}.relu" for name in blocks})
+        for block in blocks.values():
+            self.assertIsInstance(block.relu, nn.ReLU)
+            self.assertTrue(block.relu.inplace)
+
     def test_fused_dendrites_start_with_the_same_effective_mapping(self):
         torch.manual_seed(42)
         baseline = MODELS["neco-resnet18-original-init-linear-dendrites"].build(102).eval()
