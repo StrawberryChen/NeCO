@@ -163,9 +163,11 @@ def neco_resnet18_original_init_linear_dendrites(
     return model
 
 
-def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False):
+def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False, trainable_soma_theta=True):
     """Train one channel projection from the baseline's composed initial weights."""
-    model = neco_resnet18_original_init_linear_dendrites(num_classes, cifar=cifar)
+    model = neco_resnet18_original_init_linear_dendrites(
+        num_classes, cifar=cifar, trainable_soma_theta=trainable_soma_theta
+    )
     # Allocating the new convolutions should not change the RNG state after model construction.
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         for module in model.modules():
@@ -261,6 +263,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-silu": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused, trainable_soma_theta=False)
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

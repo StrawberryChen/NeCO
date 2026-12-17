@@ -194,12 +194,18 @@ class ReplacementTests(unittest.TestCase):
                     torch.testing.assert_close(operator(sample), expected, rtol=0, atol=0)
 
     def test_silu_ablation_freezes_only_the_somatic_thresholds(self):
+        self._assert_silu_freezes_only_somatic_thresholds("neco-resnet18-original-init-linear-dendrites")
+
+    def test_fused_silu_ablation_freezes_only_the_somatic_thresholds(self):
+        self._assert_silu_freezes_only_somatic_thresholds("neco-resnet18-original-init-linear-dendrites-fused")
+
+    def _assert_silu_freezes_only_somatic_thresholds(self, baseline_name):
         torch.manual_seed(42)
-        baseline = MODELS["neco-resnet18-original-init-linear-dendrites"].build(102).eval()
+        baseline = MODELS[baseline_name].build(102).eval()
         baseline_rng = torch.random.get_rng_state()
 
         torch.manual_seed(42)
-        control = MODELS["neco-resnet18-original-init-linear-dendrites-silu"].build(102).eval()
+        control = MODELS[f"{baseline_name}-silu"].build(102).eval()
         self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
         baseline_state = baseline.state_dict()
         self.assertEqual(control.state_dict().keys(), baseline_state.keys())
