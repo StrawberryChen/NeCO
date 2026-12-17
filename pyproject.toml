@@ -13,6 +13,7 @@ dependencies = ["torch>=2.3"]
 [project.optional-dependencies]
 experiments = ["torchvision>=0.18", "numpy>=1.23", "tqdm>=4.60"]
 wandb = ["wandb>=0.17"]
+bsconv = ["bsconv==0.4.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

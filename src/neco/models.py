@@ -21,6 +21,17 @@ def standard_resnet18(num_classes, *, cifar=False):
     return model
 
 
+def official_bsconv_u_resnet18(num_classes, *, cifar=False):
+    """Load the official BSConv-U ResNet18 with its 7x7 stem for all input sizes."""
+    try:
+        from bsconv.pytorch import get_model
+    except ModuleNotFoundError as exc:
+        if exc.name != "bsconv":
+            raise
+        raise ModuleNotFoundError("Install the official baseline with `python -m pip install -e '.[bsconv]'`.") from exc
+    return get_model("resnet18_bsconvu", num_classes=num_classes)
+
+
 def neco_resnet18(
     num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False, block_relu=True,
 ):
@@ -227,6 +238,7 @@ class ModelSpec:
 MODELS = {
     "resnet18": ModelSpec(standard_resnet18),
     "resnet18-original-init": ModelSpec(resnet18_original_init),
+    "bsconv-u-resnet18": ModelSpec(official_bsconv_u_resnet18),
     "neco-resnet18": ModelSpec(neco_resnet18),
     "neco-resnet18-no-block-relu": ModelSpec(partial(neco_resnet18, block_relu=False)),
     "neco-resnet18-original-init": ModelSpec(neco_resnet18_original_init),
