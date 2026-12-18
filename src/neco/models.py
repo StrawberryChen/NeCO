@@ -163,6 +163,17 @@ def neco_resnet18_original_init_linear_dendrites(
     return model
 
 
+def neco_resnet18_original_init_linear_dendrites_no_spatial(num_classes, *, cifar=False):
+    """Remove spatial integration while retaining both projections and somatic gating."""
+    model = neco_resnet18_original_init_linear_dendrites(num_classes, cifar=cifar)
+    for module in model.modules():
+        if isinstance(module, NeCOConv2d):
+            # Preserve downsampling by sampling the second projection at the original stride.
+            module.neuron_synapse_weight.stride = module.dendrite_spatial.stride
+            module.dendrite_spatial = nn.Identity()
+    return model
+
+
 def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False, trainable_soma_theta=True):
     """Train one channel projection from the baseline's composed initial weights."""
     model = neco_resnet18_original_init_linear_dendrites(
@@ -249,6 +260,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-no-synapse-relu": ModelSpec(neco_resnet18_original_init_no_synapse_relu),
     "neco-resnet18-original-init-linear-dendrites": ModelSpec(neco_resnet18_original_init_linear_dendrites),
+    "neco-resnet18-original-init-linear-dendrites-no-spatial": ModelSpec(
+        neco_resnet18_original_init_linear_dendrites_no_spatial
+    ),
     "neco-resnet18-original-init-linear-dendrites-no-gate": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, disable_soma_gate=True)
     ),

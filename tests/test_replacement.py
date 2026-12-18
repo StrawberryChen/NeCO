@@ -193,6 +193,44 @@ class ReplacementTests(unittest.TestCase):
                     expected = integrated if gate_disabled else integrated * integrated.sigmoid()
                     torch.testing.assert_close(operator(sample), expected, rtol=0, atol=0)
 
+    def test_no_spatial_ablation_preserves_projections_gate_and_downsampling(self):
+        name = "neco-resnet18-original-init-linear-dendrites"
+        torch.manual_seed(42)
+        baseline = MODELS[name].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        ablation = MODELS[f"{name}-no-spatial"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+
+        baseline_modules = dict(baseline.named_modules())
+        operators = {path: layer for path, layer in ablation.named_modules() if isinstance(layer, NeCOConv2d)}
+        self.assertEqual(len(operators), 16)
+        baseline_state = baseline.state_dict()
+        ablation_state = ablation.state_dict()
+        self.assertEqual(baseline_state.keys() - ablation_state.keys(),
+                         {f"{path}.dendrite_spatial.weight" for path in operators})
+        for key, value in ablation_state.items():
+            self.assertTrue(torch.equal(value, baseline_state[key]), key)
+
+        with torch.no_grad():
+            for path, operator in operators.items():
+                reference = baseline_modules[path]
+                self.assertIsInstance(operator.synapse_proj, nn.Conv2d)
+                self.assertIsInstance(operator.neuron_synapse_weight, nn.Conv2d)
+                self.assertIsInstance(operator.synapse_act, nn.Identity)
+                self.assertIsInstance(operator.dendrite_act, nn.Identity)
+                self.assertIsInstance(operator.dendrite_spatial, nn.Identity)
+                self.assertFalse(operator.disable_soma_gate)
+                self.assertTrue(operator.soma_theta.requires_grad)
+                self.assertEqual(operator.neuron_synapse_weight.stride, reference.dendrite_spatial.stride)
+                # A central unit coefficient gives sampling without mixing neighboring positions.
+                reference.dendrite_spatial.weight.zero_()
+                reference.dendrite_spatial.weight[:, :, 1, 1].fill_(1)
+
+            images = torch.randn(1, 3, 224, 224)
+            self.assertEqual(ablation(images).shape, (1, 102))
+            torch.testing.assert_close(ablation(images), baseline(images))
+
     def test_silu_ablation_freezes_only_the_somatic_thresholds(self):
         self._assert_silu_freezes_only_somatic_thresholds("neco-resnet18-original-init-linear-dendrites")
 
