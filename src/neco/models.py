@@ -9,7 +9,7 @@ from torch import nn
 from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
-from .layers import NeCOConv2d
+from .layers import CompactNeCOConv2d, NeCOConv2d
 from .replace import replace_conv2d
 
 
@@ -196,6 +196,17 @@ def neco_resnet18_original_init_linear_dendrites_early_depthwise(num_classes, *,
     return model
 
 
+def neco_resnet18_original_init_compact_soma(num_classes, *, cifar=False):
+    """Use four dendrites per soma with early spatial and late channel-only synaptic projections."""
+    model = neco_resnet18_original_init_linear_dendrites_early_depthwise(num_classes, cifar=cifar)
+    with torch.random.fork_rng(devices=[]):
+        for block in model.modules():
+            if isinstance(block, BasicBlock):
+                block.conv1 = CompactNeCOConv2d(block.conv1)
+                block.conv2 = CompactNeCOConv2d(block.conv2)
+    return model
+
+
 def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False, trainable_soma_theta=True):
     """Train one channel projection from the baseline's composed initial weights."""
     model = neco_resnet18_original_init_linear_dendrites(
@@ -288,6 +299,7 @@ MODELS = {
     "neco-resnet18-original-init-linear-dendrites-early-depthwise": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_early_depthwise
     ),
+    "neco-resnet18-original-init-compact-soma": ModelSpec(neco_resnet18_original_init_compact_soma),
     "neco-resnet18-original-init-linear-dendrites-no-gate": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, disable_soma_gate=True)
     ),

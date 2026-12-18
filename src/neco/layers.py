@@ -55,3 +55,52 @@ class NeCOConv2d(nn.Module):
         threshold = self.soma_theta.view(1, -1, 1, 1)
         gate = self.soma_gate(self.soma_gate_scale * (integrated - threshold))
         return gate * integrated
+
+
+class CompactNeCOConv2d(nn.Module):
+    """Construct synaptic responses, integrate distinct dendrites, then integrate at each soma."""
+
+    def __init__(self, reference, dendrites_per_soma=4):
+        super().__init__()
+        self.synapse_proj = reference.synapse_proj
+        projection = reference.neuron_synapse_weight
+        synapses = projection.in_channels
+        somata = projection.out_channels
+        factory_kwargs = dict(device=projection.weight.device, dtype=projection.weight.dtype)
+        self.dendrites_per_soma = dendrites_per_soma
+        self.synapse_log_alpha = nn.Parameter(torch.zeros(synapses, **factory_kwargs))
+        self.dendrite_projection = nn.Conv2d(
+            synapses, somata * dendrites_per_soma, 1, stride=projection.stride,
+            groups=dendrites_per_soma, bias=False, **factory_kwargs,
+        )
+        self.soma_projection = nn.Conv2d(
+            somata * dendrites_per_soma, somata, 1, groups=somata,
+            bias=projection.bias is not None, **factory_kwargs,
+        )
+        self.soma_theta = reference.soma_theta
+        self.soma_gate_scale = reference.soma_gate_scale
+        self.soma_gate = reference.soma_gate
+
+        # Split the original projection into four disjoint contributions per soma,
+        # so the two new linear stages initially reproduce its effective weights.
+        with torch.no_grad():
+            weights = projection.weight.reshape(somata, dendrites_per_soma, synapses // dendrites_per_soma, 1, 1)
+            weights = weights.transpose(0, 1).reshape_as(self.dendrite_projection.weight)
+            self.dendrite_projection.weight.copy_(weights)
+            self.soma_projection.weight.fill_(1)
+            if projection.bias is not None:
+                self.soma_projection.bias.copy_(projection.bias)
+
+    def forward(self, x):
+        synaptic = self.synapse_proj(x)
+        alpha = self.synapse_log_alpha.exp().view(1, -1, 1, 1)
+        synaptic = synaptic / (1 + alpha * synaptic.abs())
+        dendrites = self.dendrite_projection(synaptic)
+        # The dendritic convolution emits channels by synapse group; the somatic
+        # convolution expects the branches of each soma to be adjacent instead.
+        dendrites = dendrites.unflatten(1, (self.dendrites_per_soma, self.soma_projection.out_channels))
+        dendrites = dendrites.transpose(1, 2).flatten(1, 2)
+        integrated = self.soma_projection(dendrites)
+        threshold = self.soma_theta.view(1, -1, 1, 1)
+        gate = self.soma_gate(self.soma_gate_scale * (integrated - threshold))
+        return gate * integrated

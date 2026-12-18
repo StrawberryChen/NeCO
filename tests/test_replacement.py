@@ -6,6 +6,7 @@ from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
 from neco import NeCOConv2d, replace_conv2d
+from neco.layers import CompactNeCOConv2d
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
 
@@ -278,6 +279,52 @@ class ReplacementTests(unittest.TestCase):
                 features = stage(features)
                 self.assertEqual(features.shape, (1, channels, size, size))
             self.assertEqual(model.fc(model.avgpool(features).flatten(1)).shape, (1, 102))
+
+    def test_compact_soma_preserves_initial_mapping_and_groups_four_dendrites(self):
+        torch.manual_seed(42)
+        baseline = MODELS["neco-resnet18-original-init-linear-dendrites-early-depthwise"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS["neco-resnet18-original-init-compact-soma"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+
+        baseline_state = baseline.state_dict()
+        model_state = model.state_dict()
+        for key in baseline_state.keys() & model_state.keys():
+            self.assertTrue(torch.equal(model_state[key], baseline_state[key]), key)
+
+        baseline_modules = dict(baseline.named_modules())
+        operators = {path: layer for path, layer in model.named_modules() if isinstance(layer, CompactNeCOConv2d)}
+        self.assertEqual(len(operators), 16)
+        self.assertEqual(baseline_state.keys() - model_state.keys(),
+                         {f"{path}.neuron_synapse_weight.weight" for path in operators})
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 4_859_942)
+
+        with torch.inference_mode():
+            for path, operator in operators.items():
+                reference = baseline_modules[path]
+                synapses = operator.synapse_proj.out_channels
+                somata = reference.neuron_synapse_weight.out_channels
+                self.assertEqual(repr(operator.synapse_proj), repr(reference.synapse_proj))
+                self.assertEqual(operator.dendrite_projection.groups, 4)
+                self.assertEqual(operator.dendrite_projection.in_channels, synapses)
+                self.assertEqual(operator.dendrite_projection.out_channels, 4 * somata)
+                self.assertEqual(operator.soma_projection.groups, somata)
+                self.assertEqual(operator.soma_projection.in_channels, 4 * somata)
+                self.assertEqual(operator.soma_projection.out_channels, somata)
+                self.assertTrue(operator.synapse_log_alpha.requires_grad)
+                self.assertTrue(operator.soma_theta.requires_grad)
+                self.assertTrue(torch.all(operator.soma_projection.weight == 1))
+
+                sample = torch.randn(1, operator.synapse_proj.in_channels, 7, 9)
+                synaptic = reference.synapse_proj(sample)
+                synaptic = synaptic / (1 + synaptic.abs())
+                integrated = reference.neuron_synapse_weight(synaptic)
+                expected = integrated * torch.sigmoid(integrated - reference.soma_theta.view(1, -1, 1, 1))
+                torch.testing.assert_close(operator(sample), expected)
+
+            images = torch.randn(1, 3, 224, 224)
+            self.assertEqual(model(images).shape, (1, 102))
 
     def test_silu_ablation_freezes_only_the_somatic_thresholds(self):
         self._assert_silu_freezes_only_somatic_thresholds("neco-resnet18-original-init-linear-dendrites")
