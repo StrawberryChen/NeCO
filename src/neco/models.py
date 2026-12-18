@@ -174,6 +174,28 @@ def neco_resnet18_original_init_linear_dendrites_no_spatial(num_classes, *, cifa
     return model
 
 
+def neco_resnet18_original_init_linear_dendrites_early_depthwise(num_classes, *, cifar=False):
+    """Encode spatial inputs in stages 1 and 2, then use channel-only projections."""
+    model = neco_resnet18_original_init_linear_dendrites_no_spatial(num_classes, cifar=cifar)
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        for stage in (model.layer1, model.layer2):
+            for module in stage.modules():
+                if isinstance(module, NeCOConv2d):
+                    first = module.synapse_proj
+                    second = module.neuron_synapse_weight
+                    projection = nn.Conv2d(
+                        first.in_channels, first.out_channels, 3, stride=second.stride, padding=1,
+                        groups=first.in_channels, bias=first.bias is not None,
+                        device=first.weight.device, dtype=first.weight.dtype,
+                    )
+                    if first.bias is not None:
+                        projection.bias.copy_(first.bias)
+                    module.synapse_proj = projection
+                    # Downsampling now occurs during the spatial projection.
+                    second.stride = (1, 1)
+    return model
+
+
 def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False, trainable_soma_theta=True):
     """Train one channel projection from the baseline's composed initial weights."""
     model = neco_resnet18_original_init_linear_dendrites(
@@ -262,6 +284,9 @@ MODELS = {
     "neco-resnet18-original-init-linear-dendrites": ModelSpec(neco_resnet18_original_init_linear_dendrites),
     "neco-resnet18-original-init-linear-dendrites-no-spatial": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_no_spatial
+    ),
+    "neco-resnet18-original-init-linear-dendrites-early-depthwise": ModelSpec(
+        neco_resnet18_original_init_linear_dendrites_early_depthwise
     ),
     "neco-resnet18-original-init-linear-dendrites-no-gate": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites, disable_soma_gate=True)

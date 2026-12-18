@@ -231,6 +231,54 @@ class ReplacementTests(unittest.TestCase):
             self.assertEqual(ablation(images).shape, (1, 102))
             torch.testing.assert_close(ablation(images), baseline(images))
 
+    def test_early_depthwise_projection_preserves_shared_weights_and_stage_geometry(self):
+        name = "neco-resnet18-original-init-linear-dendrites"
+        torch.manual_seed(42)
+        baseline = MODELS[f"{name}-no-spatial"].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS[f"{name}-early-depthwise"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+
+        baseline_modules = dict(baseline.named_modules())
+        operators = {path: layer for path, layer in model.named_modules() if isinstance(layer, NeCOConv2d)}
+        early = {path for path in operators if path.startswith(("layer1.", "layer2."))}
+        self.assertEqual(len(operators), 16)
+        self.assertEqual(len(early), 8)
+        baseline_state = baseline.state_dict()
+        self.assertEqual(model.state_dict().keys(), baseline_state.keys())
+        replaced = {f"{path}.synapse_proj.weight" for path in early}
+        for key, value in model.state_dict().items():
+            if key not in replaced:
+                self.assertTrue(torch.equal(value, baseline_state[key]), key)
+
+        for path, operator in operators.items():
+            reference = baseline_modules[path]
+            first = operator.synapse_proj
+            second = operator.neuron_synapse_weight
+            self.assertIsInstance(operator.dendrite_spatial, nn.Identity)
+            self.assertIsInstance(operator.synapse_act, nn.Identity)
+            self.assertIsInstance(operator.dendrite_act, nn.Identity)
+            self.assertFalse(operator.disable_soma_gate)
+            self.assertTrue(operator.soma_theta.requires_grad)
+            self.assertEqual(second.kernel_size, (1, 1))
+            if path in early:
+                self.assertEqual(first.kernel_size, (3, 3))
+                self.assertEqual(first.groups, first.in_channels)
+                self.assertEqual(first.out_channels, 2 * first.in_channels)
+                self.assertEqual(first.stride, reference.neuron_synapse_weight.stride)
+                self.assertEqual(second.stride, (1, 1))
+            else:
+                self.assertEqual(repr(operator), repr(reference))
+
+        with torch.inference_mode():
+            features = model.maxpool(model.relu(model.bn1(model.conv1(torch.randn(1, 3, 224, 224)))))
+            for stage, channels, size in zip((model.layer1, model.layer2, model.layer3, model.layer4),
+                                             (64, 128, 256, 512), (56, 28, 14, 7)):
+                features = stage(features)
+                self.assertEqual(features.shape, (1, channels, size, size))
+            self.assertEqual(model.fc(model.avgpool(features).flatten(1)).shape, (1, 102))
+
     def test_silu_ablation_freezes_only_the_somatic_thresholds(self):
         self._assert_silu_freezes_only_somatic_thresholds("neco-resnet18-original-init-linear-dendrites")
 
