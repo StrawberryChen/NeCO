@@ -97,16 +97,34 @@ class SummedLocalMembraneSpatialConv2d(_DepthwiseSpatialIntegration):
         self.membrane_scale = nn.Parameter(reference.weight.new_zeros(self.out_channels))
         self.membrane_theta = nn.Parameter(reference.weight.new_zeros((self.out_channels, math.prod(self.kernel_size))))
 
+    def membrane_modulation(self, neighborhood_sum):
+        kh, kw = self.kernel_size
+        scale = self.membrane_scale.to(dtype=neighborhood_sum.dtype).view(1, 1, 1, -1, 1, 1)
+        membrane = neighborhood_sum * scale
+        threshold = self.membrane_theta.to(dtype=membrane.dtype).view(1, 1, 1, self.out_channels, kh, kw)
+        return torch.tanh((membrane - threshold) / 2)
+
     def forward(self, x):
         integrated = F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
-        kh, kw = self.kernel_size
         patches = self.neighborhood_views(x.to(dtype=integrated.dtype))
-        scale = self.membrane_scale.to(dtype=integrated.dtype).view(1, 1, 1, -1, 1, 1)
-        membrane = patches.sum(dim=(-2, -1), keepdim=True) * scale
-        threshold = self.membrane_theta.to(dtype=integrated.dtype).view(1, 1, 1, self.out_channels, kh, kw)
-        modulation = torch.tanh((membrane - threshold) / 2)
+        modulation = self.membrane_modulation(patches.sum(dim=(-2, -1), keepdim=True))
         # The zero-initialized correction preserves the reference output exactly.
         return integrated + self.integrate_gated_patches(patches, modulation, None)
+
+
+class OptimizedSummedLocalMembraneSpatialConv2d(SummedLocalMembraneSpatialConv2d):
+    """Use sum pooling for membrane dynamics and one gated spatial reduction."""
+
+    def forward(self, x):
+        patches = self.neighborhood_views(x)
+        if self.dilation == (1, 1) and all(pad <= size // 2 for pad, size in zip(self.padding, self.kernel_size)):
+            # A divisor of one turns average pooling into a neighborhood sum.
+            neighborhood_sum = F.avg_pool2d(x, self.kernel_size, self.stride, self.padding, divisor_override=1)
+            neighborhood_sum = neighborhood_sum.permute(0, 2, 3, 1)[..., None, None]
+        else:
+            neighborhood_sum = patches.sum(dim=(-2, -1), keepdim=True)
+        gates = 1 + self.membrane_modulation(neighborhood_sum)
+        return self.integrate_gated_patches(patches, gates, self.bias)
 
 
 class TemporalIntegrationSpatialConv2d(nn.Module):

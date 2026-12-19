@@ -11,7 +11,8 @@ from torchvision.models.resnet import BasicBlock
 
 from .layers import (
     CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, NeCOConv2d,
-    OptimizedLocalMembraneSpatialConv2d, SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
+    OptimizedLocalMembraneSpatialConv2d, OptimizedSummedLocalMembraneSpatialConv2d,
+    SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
 )
 from .replace import replace_conv2d
 
@@ -251,12 +252,13 @@ def neco_resnet18_original_init_linear_dendrites_fused_local_membrane(num_classe
     return model
 
 
-def neco_resnet18_original_init_linear_dendrites_fused_local_membrane_sum(num_classes, *, cifar=False):
+def neco_resnet18_original_init_linear_dendrites_fused_local_membrane_sum(num_classes, *, cifar=False, optimized=False):
     """Use one membrane scale per channel instead of independent neighbor weights."""
     model = neco_resnet18_original_init_linear_dendrites_fused(num_classes, cifar=cifar)
+    spatial_layer = OptimizedSummedLocalMembraneSpatialConv2d if optimized else SummedLocalMembraneSpatialConv2d
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
-            module.dendrite_spatial = SummedLocalMembraneSpatialConv2d(module.dendrite_spatial)
+            module.dendrite_spatial = spatial_layer(module.dendrite_spatial)
     return model
 
 
@@ -370,6 +372,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-local-membrane-sum": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused_local_membrane_sum
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-local-membrane-sum-optimized": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused_local_membrane_sum, optimized=True)
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-temporal": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused_temporal

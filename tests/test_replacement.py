@@ -8,7 +8,7 @@ from torchvision.models.resnet import BasicBlock
 from neco import NeCOConv2d, replace_conv2d
 from neco.layers import (
     CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, OptimizedLocalMembraneSpatialConv2d,
-    SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
+    OptimizedSummedLocalMembraneSpatialConv2d, SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
 )
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
@@ -715,6 +715,47 @@ class ReplacementTests(unittest.TestCase):
         for key in ("weight", "membrane_theta"):
             torch.testing.assert_close(summed.get_parameter(key).grad, original.get_parameter(key).grad,
                                        rtol=1e-10, atol=1e-10)
+
+    def test_optimized_summed_membrane_matches_outputs_and_gradients(self):
+        for dilation, padding in (((1, 1), (1, 1)), ((2, 1), (2, 1))):
+            with self.subTest(dilation=dilation):
+                options = dict(in_channels=2, out_channels=2, kernel_size=3, stride=(2, 1),
+                               padding=padding, dilation=dilation, groups=2, bias=True)
+                original = SummedLocalMembraneSpatialConv2d(nn.Conv2d(**options).double())
+                optimized = OptimizedSummedLocalMembraneSpatialConv2d(nn.Conv2d(**options).double())
+                with torch.no_grad():
+                    original.membrane_scale.copy_(torch.tensor([0.2, -0.3]))
+                    original.membrane_theta.normal_(0, 0.3)
+                optimized.load_state_dict(original.state_dict(), strict=True)
+                x = torch.randn(2, 2, 9, 11, dtype=torch.float64).contiguous(memory_format=torch.channels_last)
+                original_input = x.clone().requires_grad_()
+                optimized_input = x.clone().requires_grad_()
+                expected = original(original_input)
+                actual = optimized(optimized_input)
+                torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+                expected.square().mean().backward()
+                actual.square().mean().backward()
+                torch.testing.assert_close(optimized_input.grad, original_input.grad, rtol=1e-10, atol=1e-10)
+                for name, parameter in original.named_parameters():
+                    torch.testing.assert_close(optimized.get_parameter(name).grad, parameter.grad, rtol=1e-10, atol=1e-10)
+
+    def test_optimized_summed_model_preserves_initial_parameters(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused-local-membrane-sum"
+        torch.manual_seed(42)
+        original = MODELS[name].build(102).eval()
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        optimized = MODELS[f"{name}-optimized"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
+        self.assertEqual(optimized.state_dict().keys(), original.state_dict().keys())
+        for key, value in original.state_dict().items():
+            self.assertTrue(torch.equal(value, optimized.state_dict()[key]), key)
+        self.assertEqual(sum(p.numel() for p in optimized.parameters()), 1_544_614)
+        self.assertEqual(sum(isinstance(layer, OptimizedSummedLocalMembraneSpatialConv2d)
+                             for layer in optimized.modules()), 16)
+        with torch.inference_mode():
+            images = torch.randn(2, 3, 224, 224).contiguous(memory_format=torch.channels_last)
+            torch.testing.assert_close(optimized(images), original(images), rtol=1e-5, atol=1e-6)
 
     def test_temporal_scan_matches_the_row_major_recurrence(self):
         reference = nn.Conv2d(2, 2, 3, stride=(2, 1), padding=1, groups=2, bias=False).double()
