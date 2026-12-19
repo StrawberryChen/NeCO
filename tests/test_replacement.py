@@ -6,7 +6,10 @@ from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
 from neco import NeCOConv2d, replace_conv2d
-from neco.layers import CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d
+from neco.layers import (
+    CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, OptimizedLocalMembraneSpatialConv2d,
+    TemporalIntegrationSpatialConv2d,
+)
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
 
@@ -577,6 +580,109 @@ class ReplacementTests(unittest.TestCase):
                 gates = 2 * torch.sigmoid(membrane - layer.membrane_theta)
                 expected[:, :, row, col] = (patch * gates * reference.weight.flatten(1)).sum(dim=2)
         torch.testing.assert_close(layer(x), expected)
+
+    def test_optimized_local_membrane_preserves_outputs_and_gradients(self):
+        reference = nn.Conv2d(3, 3, 3, stride=(2, 1), padding=(2, 1), dilation=(2, 1),
+                              groups=3, bias=True).double()
+        original = LocalMembraneSpatialConv2d(reference)
+        optimized = OptimizedLocalMembraneSpatialConv2d(
+            nn.Conv2d(3, 3, 3, stride=(2, 1), padding=(2, 1), dilation=(2, 1), groups=3, bias=True).double()
+        )
+        with torch.no_grad():
+            original.membrane_weight.normal_(0, 0.2)
+            original.membrane_theta.normal_(0, 0.3)
+        optimized.load_state_dict(original.state_dict(), strict=True)
+        x = torch.randn(2, 3, 9, 11, dtype=torch.float64).contiguous(memory_format=torch.channels_last)
+        original_input = x.detach().clone().requires_grad_()
+        optimized_input = x.detach().clone().requires_grad_()
+        original_output = original(original_input)
+        optimized_output = optimized(optimized_input)
+        torch.testing.assert_close(optimized_output, original_output, rtol=1e-10, atol=1e-10)
+        original_output.square().mean().backward()
+        optimized_output.square().mean().backward()
+        torch.testing.assert_close(optimized_input.grad, original_input.grad, rtol=1e-10, atol=1e-10)
+        for name, parameter in original.named_parameters():
+            torch.testing.assert_close(optimized.get_parameter(name).grad, parameter.grad, rtol=1e-10, atol=1e-10)
+
+    def test_optimized_model_preserves_all_initial_parameters(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused-local-membrane"
+        torch.manual_seed(42)
+        original = MODELS[name].build(102).eval()
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        optimized = MODELS[f"{name}-optimized"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
+        original_state = original.state_dict()
+        self.assertEqual(optimized.state_dict().keys(), original_state.keys())
+        for key, value in optimized.state_dict().items():
+            self.assertTrue(torch.equal(value, original_state[key]), key)
+        self.assertEqual(sum(p.numel() for p in optimized.parameters()), 1_575_334)
+        self.assertEqual(sum(isinstance(layer, OptimizedLocalMembraneSpatialConv2d)
+                             for layer in optimized.modules()), 16)
+        with torch.inference_mode():
+            images = torch.randn(2, 3, 224, 224).contiguous(memory_format=torch.channels_last)
+            torch.testing.assert_close(optimized(images), original(images), rtol=1e-5, atol=1e-6)
+
+    def test_temporal_integration_preserves_fused_initial_state(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused"
+        torch.manual_seed(42)
+        baseline = MODELS[name].build(102).eval()
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        temporal = MODELS[f"{name}-temporal"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
+        baseline_state = baseline.state_dict()
+        temporal_state = temporal.state_dict()
+        layers = {name: layer for name, layer in temporal.named_modules()
+                  if isinstance(layer, TemporalIntegrationSpatialConv2d)}
+        self.assertEqual(len(layers), 16)
+        self.assertEqual(temporal_state.keys() - baseline_state.keys(),
+                         {f"{path}.{key}" for path in layers for key in ("decay_logit", "input_scale", "membrane_theta")})
+        for name, value in baseline_state.items():
+            self.assertTrue(torch.equal(value, temporal_state[name]), name)
+        self.assertEqual(sum(p.numel() for p in temporal.parameters()), 1_517_734)
+        for layer in layers.values():
+            self.assertTrue(torch.all(layer.decay_logit.sigmoid() == 0.5))
+            self.assertTrue(torch.all(layer.input_scale == 0))
+            self.assertTrue(torch.all(layer.membrane_theta == 0))
+        with torch.inference_mode():
+            images = torch.randn(2, 3, 224, 224)
+            torch.testing.assert_close(temporal(images), baseline(images), rtol=0, atol=0)
+
+        temporal.train()
+        temporal(torch.randn(2, 3, 32, 32)).square().mean().backward()
+        for layer in layers.values():
+            for parameter in (layer.input_scale, layer.membrane_theta):
+                self.assertTrue(parameter.requires_grad)
+                self.assertTrue(torch.isfinite(parameter.grad).all())
+                self.assertGreater(torch.count_nonzero(parameter.grad).item(), 0)
+
+    def test_temporal_scan_matches_the_row_major_recurrence(self):
+        reference = nn.Conv2d(2, 2, 3, stride=(2, 1), padding=1, groups=2, bias=False).double()
+        layer = TemporalIntegrationSpatialConv2d(reference)
+        with torch.no_grad():
+            layer.decay_logit.copy_(torch.tensor([-0.4, 0.7]))
+            layer.input_scale.copy_(torch.tensor([0.5, -0.2]))
+            layer.membrane_theta.copy_(torch.tensor([0.1, -0.3]))
+        x = torch.randn(2, 2, 7, 9, dtype=torch.float64)
+        padded = nn.functional.pad(x, (1, 1, 1, 1))
+        expected = torch.empty(2, 2, 4, 9, dtype=torch.float64)
+        for row in range(4):
+            for col in range(9):
+                patch = padded[:, :, 2 * row:2 * row + 3, col:col + 3].flatten(2)
+                state = torch.zeros_like(patch[:, :, 0])
+                output = torch.zeros_like(state)
+                for t in range(9):
+                    response = patch[:, :, t]
+                    state = layer.decay_logit.sigmoid() * state + layer.input_scale * response
+                    output = output + reference.weight.flatten(1)[:, t] * response * 2 * torch.sigmoid(state - layer.membrane_theta)
+                expected[:, :, row, col] = output
+        actual = layer(x)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+        actual.square().mean().backward()
+        for parameter in (layer.decay_logit, layer.input_scale, layer.membrane_theta):
+            self.assertTrue(torch.isfinite(parameter.grad).all())
+            self.assertGreater(torch.count_nonzero(parameter.grad).item(), 0)
 
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):

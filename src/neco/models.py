@@ -9,7 +9,10 @@ from torch import nn
 from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
-from .layers import CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, NeCOConv2d
+from .layers import (
+    CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, NeCOConv2d,
+    OptimizedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
+)
 from .replace import replace_conv2d
 
 
@@ -238,12 +241,22 @@ def neco_resnet18_original_init_linear_dendrites_fused(
     return model
 
 
-def neco_resnet18_original_init_linear_dendrites_fused_local_membrane(num_classes, *, cifar=False):
+def neco_resnet18_original_init_linear_dendrites_fused_local_membrane(num_classes, *, cifar=False, optimized=False):
     """Add zero-initialized local membrane modulation to the fused reference."""
+    model = neco_resnet18_original_init_linear_dendrites_fused(num_classes, cifar=cifar)
+    spatial_layer = OptimizedLocalMembraneSpatialConv2d if optimized else LocalMembraneSpatialConv2d
+    for module in model.modules():
+        if isinstance(module, NeCOConv2d):
+            module.dendrite_spatial = spatial_layer(module.dendrite_spatial)
+    return model
+
+
+def neco_resnet18_original_init_linear_dendrites_fused_temporal(num_classes, *, cifar=False):
+    """Add a row-major membrane scan to the fused reference's spatial integration."""
     model = neco_resnet18_original_init_linear_dendrites_fused(num_classes, cifar=cifar)
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
-            module.dendrite_spatial = LocalMembraneSpatialConv2d(module.dendrite_spatial)
+            module.dendrite_spatial = TemporalIntegrationSpatialConv2d(module.dendrite_spatial)
     return model
 
 
@@ -342,6 +355,12 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-local-membrane": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused_local_membrane
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-local-membrane-optimized": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused_local_membrane, optimized=True)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-temporal": ModelSpec(
+        neco_resnet18_original_init_linear_dendrites_fused_temporal
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

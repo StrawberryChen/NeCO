@@ -56,6 +56,81 @@ class LocalMembraneSpatialConv2d(nn.Module):
         return integrated + correction.reshape_as(integrated)
 
 
+class OptimizedLocalMembraneSpatialConv2d(LocalMembraneSpatialConv2d):
+    """Integrate gated neighborhood views directly, without a separate correction convolution."""
+
+    def forward(self, x):
+        membrane = F.conv2d(x, self.membrane_weight, None, self.stride, self.padding, self.dilation, self.groups)
+        kh, kw = self.kernel_size
+        dh, dw = self.dilation
+        ph, pw = self.padding
+        sh, sw = self.stride
+
+        # Tensor.unfold produces overlapping views instead of allocating an im2col buffer.
+        patches = F.pad(x, (pw, pw, ph, ph)).permute(0, 2, 3, 1)
+        patches = patches.unfold(1, (kh - 1) * dh + 1, sh).unfold(2, (kw - 1) * dw + 1, sw)
+        patches = patches[..., ::dh, ::dw]
+        threshold = self.membrane_theta.to(dtype=membrane.dtype).view(1, 1, 1, self.out_channels, kh, kw)
+        local_state = membrane.permute(0, 2, 3, 1)[..., None, None]
+        gates = 1 + torch.tanh((local_state - threshold) / 2)
+        gated_patches = (gates * patches).flatten(3).permute(0, 3, 1, 2)
+
+        # Each group reduces its own gated kernel positions with the original spatial weights.
+        weight = self.weight.reshape(self.out_channels, kh * kw, 1, 1)
+        return F.conv2d(gated_patches, weight, self.bias, groups=self.groups)
+
+
+class TemporalIntegrationSpatialConv2d(nn.Module):
+    """Scan each spatial neighborhood with a leaky, channel-specific membrane state."""
+
+    def __init__(self, reference):
+        super().__init__()
+        if reference.groups != reference.in_channels or reference.in_channels != reference.out_channels:
+            raise ValueError("Temporal integration requires a depthwise convolution")
+        if reference.padding_mode != "zeros":
+            raise ValueError("Temporal integration requires zero padding")
+        self.in_channels = reference.in_channels
+        self.out_channels = reference.out_channels
+        self.groups = reference.groups
+        self.kernel_size = reference.kernel_size
+        self.stride = reference.stride
+        self.padding = reference.padding
+        self.dilation = reference.dilation
+        self.padding_mode = reference.padding_mode
+        self.weight = reference.weight
+        self.bias = reference.bias
+        self.decay_logit = nn.Parameter(reference.weight.new_zeros(self.out_channels))
+        self.input_scale = nn.Parameter(reference.weight.new_zeros(self.out_channels))
+        self.membrane_theta = nn.Parameter(reference.weight.new_zeros(self.out_channels))
+
+    def forward(self, x):
+        integrated = F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
+        kh, kw = self.kernel_size
+        dh, dw = self.dilation
+        ph, pw = self.padding
+        sh, sw = self.stride
+        patches = F.pad(x.to(dtype=integrated.dtype), (pw, pw, ph, ph))
+        patches = patches.unfold(2, (kh - 1) * dh + 1, sh).unfold(3, (kw - 1) * dw + 1, sw)
+        patches = patches[..., ::dh, ::dw]
+
+        decay = self.decay_logit.sigmoid().to(dtype=integrated.dtype).view(1, -1, 1, 1)
+        input_scale = self.input_scale.to(dtype=integrated.dtype).view(1, -1, 1, 1)
+        threshold = self.membrane_theta.to(dtype=integrated.dtype).view(1, -1, 1, 1)
+        weights = self.weight.to(dtype=integrated.dtype)
+        membrane = torch.zeros_like(integrated)
+        correction = torch.zeros_like(integrated)
+        # Each output window starts at zero, scanning left to right, top to bottom.
+        for row in range(kh):
+            for col in range(kw):
+                response = patches[..., row, col]
+                membrane = decay * membrane + input_scale * response
+                modulation = torch.tanh((membrane - threshold) / 2)
+                weight = weights[:, 0, row, col].view(1, -1, 1, 1)
+                correction = torch.addcmul(correction, response * weight, modulation)
+        # The correction is exactly zero at initialization, preserving the reference output.
+        return integrated + correction
+
+
 class NeCOConv2d(nn.Module):
     """Map synaptic responses to dendrites, integrate, then apply somatic gating."""
 
