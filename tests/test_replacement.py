@@ -6,7 +6,7 @@ from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
 from neco import NeCOConv2d, replace_conv2d
-from neco.layers import CompactNeCOConv2d, LearnableSoftsign
+from neco.layers import CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
 
@@ -525,6 +525,58 @@ class ReplacementTests(unittest.TestCase):
         activation(sample).square().mean().backward()
         self.assertTrue(activation.log_alpha.requires_grad)
         self.assertGreater(torch.count_nonzero(activation.log_alpha.grad).item(), 0)
+
+    def test_fused_local_membrane_starts_from_the_reference_and_learns(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused"
+        torch.manual_seed(42)
+        reference = MODELS[name].build(102).eval()
+        reference_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS[f"{name}-local-membrane"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), reference_rng))
+
+        reference_state = reference.state_dict()
+        model_state = model.state_dict()
+        spatial_layers = {path: layer for path, layer in model.named_modules()
+                          if isinstance(layer, LocalMembraneSpatialConv2d)}
+        self.assertEqual(len(spatial_layers), 16)
+        self.assertEqual(model_state.keys() - reference_state.keys(),
+                         {f"{path}.{key}" for path in spatial_layers for key in ("membrane_weight", "membrane_theta")})
+        for name, value in reference_state.items():
+            self.assertTrue(torch.equal(value, model_state[name]), name)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 1_575_334)
+        for layer in spatial_layers.values():
+            self.assertTrue(torch.all(layer.membrane_weight == 0))
+            self.assertTrue(torch.all(layer.membrane_theta == 0))
+
+        with torch.inference_mode():
+            images = torch.randn(2, 3, 224, 224)
+            torch.testing.assert_close(model(images), reference(images), rtol=0, atol=0)
+
+        model.train()
+        model(torch.randn(2, 3, 32, 32)).square().mean().backward()
+        for layer in spatial_layers.values():
+            for parameter in (layer.membrane_weight, layer.membrane_theta):
+                self.assertTrue(parameter.requires_grad)
+                self.assertTrue(torch.isfinite(parameter.grad).all())
+                self.assertGreater(torch.count_nonzero(parameter.grad).item(), 0)
+
+    def test_local_membrane_spatial_weights_match_patchwise_formula(self):
+        reference = nn.Conv2d(2, 2, 3, stride=2, padding=1, groups=2, bias=False).double()
+        layer = LocalMembraneSpatialConv2d(reference)
+        with torch.no_grad():
+            layer.membrane_weight.normal_(0, 0.2)
+            layer.membrane_theta.normal_(0, 0.3)
+        x = torch.randn(2, 2, 7, 9, dtype=torch.float64)
+        padded = nn.functional.pad(x, (1, 1, 1, 1))
+        expected = torch.empty(2, 2, 4, 5, dtype=torch.float64)
+        for row in range(4):
+            for col in range(5):
+                patch = padded[:, :, 2 * row:2 * row + 3, 2 * col:2 * col + 3].flatten(2)
+                membrane = (patch * layer.membrane_weight.flatten(1)).sum(dim=2, keepdim=True)
+                gates = 2 * torch.sigmoid(membrane - layer.membrane_theta)
+                expected[:, :, row, col] = (patch * gates * reference.weight.flatten(1)).sum(dim=2)
+        torch.testing.assert_close(layer(x), expected)
 
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):

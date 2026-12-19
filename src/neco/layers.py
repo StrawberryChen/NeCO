@@ -4,6 +4,7 @@ import math
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 
 class LearnableSoftsign(nn.Module):
@@ -18,6 +19,41 @@ class LearnableSoftsign(nn.Module):
     def forward(self, x):
         alpha = self.log_alpha.exp().view(1, -1, 1, 1)
         return x / (1 + alpha * x.abs())
+
+
+class LocalMembraneSpatialConv2d(nn.Module):
+    """Modulate each neighborhood response using its shared local membrane state."""
+
+    def __init__(self, reference):
+        super().__init__()
+        if reference.groups != reference.in_channels or reference.in_channels != reference.out_channels:
+            raise ValueError("Local membrane integration requires a depthwise convolution")
+        if reference.padding_mode != "zeros":
+            raise ValueError("Local membrane integration requires zero padding")
+        self.in_channels = reference.in_channels
+        self.out_channels = reference.out_channels
+        self.groups = reference.groups
+        self.kernel_size = reference.kernel_size
+        self.stride = reference.stride
+        self.padding = reference.padding
+        self.dilation = reference.dilation
+        self.padding_mode = reference.padding_mode
+        self.weight = reference.weight
+        self.bias = reference.bias
+        self.membrane_weight = nn.Parameter(torch.zeros_like(reference.weight))
+        self.membrane_theta = nn.Parameter(reference.weight.new_zeros((self.out_channels, math.prod(self.kernel_size))))
+
+    def forward(self, x):
+        integrated = F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
+        membrane = F.conv2d(x, self.membrane_weight, None, self.stride, self.padding, self.dilation, self.groups)
+        patches = F.unfold(x, self.kernel_size, self.dilation, self.padding, self.stride)
+        patches = patches.reshape(x.shape[0], self.out_channels, math.prod(self.kernel_size), -1)
+        threshold = self.membrane_theta.to(dtype=membrane.dtype).view(1, self.out_channels, -1, 1)
+        # tanh(z / 2) equals 2 * sigmoid(z) - 1. Adding only the change
+        # to the original convolution makes zero initialization an exact identity.
+        modulation = torch.tanh((membrane.flatten(2).unsqueeze(2) - threshold) / 2)
+        correction = torch.einsum("bckl,ck->bcl", patches * modulation, self.weight.flatten(1))
+        return integrated + correction.reshape_as(integrated)
 
 
 class NeCOConv2d(nn.Module):

@@ -9,7 +9,7 @@ from torch import nn
 from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
-from .layers import CompactNeCOConv2d, LearnableSoftsign, NeCOConv2d
+from .layers import CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, NeCOConv2d
 from .replace import replace_conv2d
 
 
@@ -238,6 +238,15 @@ def neco_resnet18_original_init_linear_dendrites_fused(
     return model
 
 
+def neco_resnet18_original_init_linear_dendrites_fused_local_membrane(num_classes, *, cifar=False):
+    """Add zero-initialized local membrane modulation to the fused reference."""
+    model = neco_resnet18_original_init_linear_dendrites_fused(num_classes, cifar=cifar)
+    for module in model.modules():
+        if isinstance(module, NeCOConv2d):
+            module.dendrite_spatial = LocalMembraneSpatialConv2d(module.dendrite_spatial)
+    return model
+
+
 def _spatial_conv(channels, stride):
     return nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=channels, bias=False)
 
@@ -330,6 +339,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-softsign-alpha001": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites_fused, synaptic_softsign=True, synaptic_alpha_init=0.01)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-local-membrane": ModelSpec(
+        neco_resnet18_original_init_linear_dendrites_fused_local_membrane
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),
