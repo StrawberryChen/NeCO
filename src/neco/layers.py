@@ -9,9 +9,11 @@ from torch import nn
 class LearnableSoftsign(nn.Module):
     """Apply signed saturation with an independent positive scale per channel."""
 
-    def __init__(self, channels, *, device=None, dtype=None):
+    def __init__(self, channels, *, alpha_init=1.0, device=None, dtype=None):
         super().__init__()
-        self.log_alpha = nn.Parameter(torch.zeros(channels, device=device, dtype=dtype))
+        if not math.isfinite(alpha_init) or alpha_init <= 0:
+            raise ValueError("alpha_init must be finite and positive")
+        self.log_alpha = nn.Parameter(torch.full((channels,), math.log(alpha_init), device=device, dtype=dtype))
 
     def forward(self, x):
         alpha = self.log_alpha.exp().view(1, -1, 1, 1)

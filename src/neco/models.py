@@ -208,7 +208,7 @@ def neco_resnet18_original_init_compact_soma(num_classes, *, cifar=False):
 
 
 def neco_resnet18_original_init_linear_dendrites_fused(
-    num_classes, *, cifar=False, trainable_soma_theta=True, synaptic_softsign=False,
+    num_classes, *, cifar=False, trainable_soma_theta=True, synaptic_softsign=False, synaptic_alpha_init=1.0,
 ):
     """Train one channel projection from the baseline's composed initial weights."""
     model = neco_resnet18_original_init_linear_dendrites(
@@ -232,7 +232,8 @@ def neco_resnet18_original_init_linear_dendrites_fused(
                 module.neuron_synapse_weight = projection
                 if synaptic_softsign:
                     module.synapse_act = LearnableSoftsign(
-                        projection.in_channels, device=projection.weight.device, dtype=projection.weight.dtype,
+                        projection.in_channels, alpha_init=synaptic_alpha_init,
+                        device=projection.weight.device, dtype=projection.weight.dtype,
                     )
     return model
 
@@ -326,6 +327,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-softsign": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites_fused, synaptic_softsign=True)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-softsign-alpha001": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused, synaptic_softsign=True, synaptic_alpha_init=0.01)
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

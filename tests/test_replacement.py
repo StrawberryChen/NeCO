@@ -499,6 +499,33 @@ class ReplacementTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(grad).all())
             self.assertGreater(torch.count_nonzero(grad).item(), 0)
 
+    def test_weak_softsign_initialization_only_changes_alpha(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused-softsign"
+        torch.manual_seed(42)
+        reference = MODELS[name].build(102).eval()
+        reference_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS[f"{name}-alpha001"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), reference_rng))
+        reference_state = reference.state_dict()
+        self.assertEqual(model.state_dict().keys(), reference_state.keys())
+        saturation_keys = {f"{path}.synapse_act.log_alpha" for path, layer in model.named_modules()
+                           if isinstance(layer, NeCOConv2d)}
+        self.assertEqual(len(saturation_keys), 16)
+        for key, value in model.state_dict().items():
+            if key in saturation_keys:
+                torch.testing.assert_close(value.exp(), torch.full_like(value, 0.01))
+                self.assertTrue(torch.all(reference_state[key] == 0))
+            else:
+                self.assertTrue(torch.equal(value, reference_state[key]), key)
+
+        activation = model.layer1[0].conv1.synapse_act
+        sample = torch.randn(2, 64, 8, 8)
+        torch.testing.assert_close(activation(sample), sample / (1 + 0.01 * sample.abs()))
+        activation(sample).square().mean().backward()
+        self.assertTrue(activation.log_alpha.requires_grad)
+        self.assertGreater(torch.count_nonzero(activation.log_alpha.grad).item(), 0)
+
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):
             with self.subTest(cifar=cifar):
