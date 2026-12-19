@@ -8,7 +8,7 @@ from torchvision.models.resnet import BasicBlock
 from neco import NeCOConv2d, replace_conv2d
 from neco.layers import (
     CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, OptimizedLocalMembraneSpatialConv2d,
-    TemporalIntegrationSpatialConv2d,
+    SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
 )
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
@@ -656,6 +656,65 @@ class ReplacementTests(unittest.TestCase):
                 self.assertTrue(parameter.requires_grad)
                 self.assertTrue(torch.isfinite(parameter.grad).all())
                 self.assertGreater(torch.count_nonzero(parameter.grad).item(), 0)
+
+    def test_summed_membrane_preserves_fused_initial_state(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused"
+        torch.manual_seed(42)
+        reference = MODELS[name].build(102).eval()
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS[f"{name}-local-membrane-sum"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
+        reference_state = reference.state_dict()
+        model_state = model.state_dict()
+        layers = {path: layer for path, layer in model.named_modules()
+                  if isinstance(layer, SummedLocalMembraneSpatialConv2d)}
+        self.assertEqual(len(layers), 16)
+        self.assertEqual(model_state.keys() - reference_state.keys(),
+                         {f"{path}.{key}" for path in layers for key in ("membrane_scale", "membrane_theta")})
+        for key, value in reference_state.items():
+            self.assertTrue(torch.equal(value, model_state[key]), key)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 1_544_614)
+        for layer in layers.values():
+            self.assertTrue(torch.all(layer.membrane_scale == 0))
+            self.assertTrue(torch.all(layer.membrane_theta == 0))
+        with torch.inference_mode():
+            images = torch.randn(2, 3, 224, 224)
+            torch.testing.assert_close(model(images), reference(images), rtol=0, atol=0)
+
+        model.train()
+        model(torch.randn(2, 3, 32, 32)).square().mean().backward()
+        for layer in layers.values():
+            for parameter in (layer.membrane_scale, layer.membrane_theta):
+                self.assertTrue(parameter.requires_grad)
+                self.assertTrue(torch.isfinite(parameter.grad).all())
+                self.assertGreater(torch.count_nonzero(parameter.grad).item(), 0)
+
+    def test_summed_membrane_matches_equal_neighbor_weights(self):
+        args = dict(in_channels=2, out_channels=2, kernel_size=3, stride=(2, 1), padding=(2, 1),
+                    dilation=(2, 1), groups=2, bias=False)
+        original = LocalMembraneSpatialConv2d(nn.Conv2d(**args).double())
+        summed = SummedLocalMembraneSpatialConv2d(nn.Conv2d(**args).double())
+        with torch.no_grad():
+            summed.weight.copy_(original.weight)
+            summed.membrane_scale.copy_(torch.tensor([0.2, -0.3]))
+            summed.membrane_theta.normal_(0, 0.3)
+            original.membrane_weight.copy_(summed.membrane_scale.view(-1, 1, 1, 1).expand_as(original.membrane_weight))
+            original.membrane_theta.copy_(summed.membrane_theta)
+        x = torch.randn(2, 2, 9, 11, dtype=torch.float64)
+        original_input = x.clone().requires_grad_()
+        summed_input = x.clone().requires_grad_()
+        expected = original(original_input)
+        actual = summed(summed_input)
+        torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+        expected.square().mean().backward()
+        actual.square().mean().backward()
+        torch.testing.assert_close(summed_input.grad, original_input.grad, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(summed.membrane_scale.grad, original.membrane_weight.grad.sum(dim=(1, 2, 3)),
+                                   rtol=1e-10, atol=1e-10)
+        for key in ("weight", "membrane_theta"):
+            torch.testing.assert_close(summed.get_parameter(key).grad, original.get_parameter(key).grad,
+                                       rtol=1e-10, atol=1e-10)
 
     def test_temporal_scan_matches_the_row_major_recurrence(self):
         reference = nn.Conv2d(2, 2, 3, stride=(2, 1), padding=1, groups=2, bias=False).double()

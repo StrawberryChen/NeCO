@@ -21,15 +21,13 @@ class LearnableSoftsign(nn.Module):
         return x / (1 + alpha * x.abs())
 
 
-class LocalMembraneSpatialConv2d(nn.Module):
-    """Modulate each neighborhood response using its shared local membrane state."""
-
+class _DepthwiseSpatialIntegration(nn.Module):
     def __init__(self, reference):
         super().__init__()
         if reference.groups != reference.in_channels or reference.in_channels != reference.out_channels:
-            raise ValueError("Local membrane integration requires a depthwise convolution")
+            raise ValueError("Spatial integration requires a depthwise convolution")
         if reference.padding_mode != "zeros":
-            raise ValueError("Local membrane integration requires zero padding")
+            raise ValueError("Spatial integration requires zero padding")
         self.in_channels = reference.in_channels
         self.out_channels = reference.out_channels
         self.groups = reference.groups
@@ -40,6 +38,28 @@ class LocalMembraneSpatialConv2d(nn.Module):
         self.padding_mode = reference.padding_mode
         self.weight = reference.weight
         self.bias = reference.bias
+
+    def neighborhood_views(self, x):
+        kh, kw = self.kernel_size
+        dh, dw = self.dilation
+        ph, pw = self.padding
+        sh, sw = self.stride
+        # Tensor.unfold produces overlapping views instead of an im2col buffer.
+        patches = F.pad(x, (pw, pw, ph, ph)).permute(0, 2, 3, 1)
+        patches = patches.unfold(1, (kh - 1) * dh + 1, sh).unfold(2, (kw - 1) * dw + 1, sw)
+        return patches[..., ::dh, ::dw]
+
+    def integrate_gated_patches(self, patches, gates, bias):
+        gated_patches = (gates * patches).flatten(3).permute(0, 3, 1, 2)
+        weight = self.weight.reshape(self.out_channels, math.prod(self.kernel_size), 1, 1)
+        return F.conv2d(gated_patches, weight, bias, groups=self.groups)
+
+
+class LocalMembraneSpatialConv2d(_DepthwiseSpatialIntegration):
+    """Modulate each neighborhood response using its shared local membrane state."""
+
+    def __init__(self, reference):
+        super().__init__(reference)
         self.membrane_weight = nn.Parameter(torch.zeros_like(reference.weight))
         self.membrane_theta = nn.Parameter(reference.weight.new_zeros((self.out_channels, math.prod(self.kernel_size))))
 
@@ -62,22 +82,31 @@ class OptimizedLocalMembraneSpatialConv2d(LocalMembraneSpatialConv2d):
     def forward(self, x):
         membrane = F.conv2d(x, self.membrane_weight, None, self.stride, self.padding, self.dilation, self.groups)
         kh, kw = self.kernel_size
-        dh, dw = self.dilation
-        ph, pw = self.padding
-        sh, sw = self.stride
-
-        # Tensor.unfold produces overlapping views instead of allocating an im2col buffer.
-        patches = F.pad(x, (pw, pw, ph, ph)).permute(0, 2, 3, 1)
-        patches = patches.unfold(1, (kh - 1) * dh + 1, sh).unfold(2, (kw - 1) * dw + 1, sw)
-        patches = patches[..., ::dh, ::dw]
+        patches = self.neighborhood_views(x)
         threshold = self.membrane_theta.to(dtype=membrane.dtype).view(1, 1, 1, self.out_channels, kh, kw)
         local_state = membrane.permute(0, 2, 3, 1)[..., None, None]
         gates = 1 + torch.tanh((local_state - threshold) / 2)
-        gated_patches = (gates * patches).flatten(3).permute(0, 3, 1, 2)
+        return self.integrate_gated_patches(patches, gates, self.bias)
 
-        # Each group reduces its own gated kernel positions with the original spatial weights.
-        weight = self.weight.reshape(self.out_channels, kh * kw, 1, 1)
-        return F.conv2d(gated_patches, weight, self.bias, groups=self.groups)
+
+class SummedLocalMembraneSpatialConv2d(_DepthwiseSpatialIntegration):
+    """Calculate the local membrane state from an unweighted neighborhood sum."""
+
+    def __init__(self, reference):
+        super().__init__(reference)
+        self.membrane_scale = nn.Parameter(reference.weight.new_zeros(self.out_channels))
+        self.membrane_theta = nn.Parameter(reference.weight.new_zeros((self.out_channels, math.prod(self.kernel_size))))
+
+    def forward(self, x):
+        integrated = F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
+        kh, kw = self.kernel_size
+        patches = self.neighborhood_views(x.to(dtype=integrated.dtype))
+        scale = self.membrane_scale.to(dtype=integrated.dtype).view(1, 1, 1, -1, 1, 1)
+        membrane = patches.sum(dim=(-2, -1), keepdim=True) * scale
+        threshold = self.membrane_theta.to(dtype=integrated.dtype).view(1, 1, 1, self.out_channels, kh, kw)
+        modulation = torch.tanh((membrane - threshold) / 2)
+        # The zero-initialized correction preserves the reference output exactly.
+        return integrated + self.integrate_gated_patches(patches, modulation, None)
 
 
 class TemporalIntegrationSpatialConv2d(nn.Module):
