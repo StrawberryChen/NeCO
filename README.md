@@ -30,7 +30,30 @@ Use one entry point to choose the model, dataset, and training settings.
 
     python -m neco.train --model neco-resnet18 --dataset flowers102 --epochs 200 --amp
 
-Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102. This model uses standard ResNet18 with the 16 residual-branch convolutions replaced by NeCO. Flowers102 supplies the 102-class head and the 224×224 input size. Each dataset has a default training recipe. Pass `--recipe` to select a different one, and `--batch-size`, `--eval-every`, `--image-size`, or `--seed` to set experiment parameters. CIFAR-10 uses its native 32×32 input size.
+Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102. This model uses standard ResNet18 with the 16 residual-branch convolutions replaced by NeCO. Each dataset selects the classification head, input size, stem, and default training recipe. Pass `--recipe` to select a different recipe, and `--batch-size`, `--eval-every`, `--image-size`, or `--seed` to set experiment parameters.
+
+### Datasets
+
+| `--dataset` | Classes | Input | Train / validation / test | Default recipe | Batch size |
+| --- | ---: | --- | --- | --- | ---: |
+| `cifar10` | 10 | 32×32 | 45,000 / 5,000 / 10,000 | `cifar-sgd` | 128 |
+| `cifar100` | 100 | 32×32 | 45,000 / 5,000 / 10,000 | `cifar-adamw` | 128 |
+| `flowers102` | 102 | 224×224 | 1,020 / 1,020 / 6,149 | `flowers-adamw` | 32 |
+| `fgvc-aircraft` | 100 | 224×224 | Official train / val / test (10,000 total) | `flowers-adamw` | 32 |
+| `dtd` | 47 | 224×224 | 1,880 / 1,880 / 1,880 | `flowers-adamw` | 32 |
+| `food101` | 101 | 224×224 | 68,175 / 7,575 / 25,250 | `flowers-adamw` | 32 |
+
+CIFAR-10/100 use stratified validation holdouts with the CIFAR stem. CIFAR-100 follows the earlier normalized CIFAR-100 training protocol. Flowers102, FGVC-Aircraft (variant labels), and DTD (official partition 1) use their official splits. Food101 uses a seeded 90/10 holdout of its official training split and the official test split. `--split-seed` defaults to 42 and controls the holdouts independently of model initialization. The 224×224 datasets share ImageNet normalization, training augmentation, and evaluation preprocessing. All datasets download through torchvision and can be cached under `--data-root`.
+
+### Training recipes
+
+| Recipe | Optimizer | Learning rate | Schedule | Test checkpoint |
+| --- | --- | ---: | --- | --- |
+| `cifar-sgd` | SGD | 0.1 | Drops after 100, 150, 180 epochs | Final epoch |
+| `cifar-adamw` | AdamW | 0.0005 | 5-epoch warmup, cosine decay to 0.000001 | Best validation Top-1 |
+| `flowers-adamw` | AdamW | 0.0005 | 5-epoch warmup, cosine decay to 0.000001 | Best validation Top-1 |
+
+The default is 200 epochs with validation every five epochs. The AdamW recipes use weight decay 0.05 and gradient clipping at 1.0.
 
 For a local CPU run, pass `--device cpu --epochs 1`. The default device is CUDA. Run `python -m neco.train --help` to see registered models, datasets, and recipes.
 
@@ -67,8 +90,6 @@ Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--mod
     python -m neco.train --dataset cifar10 --experiment resnet18-replacement
     python -m neco.train --dataset flowers102 --experiment neconet18-ablation --amp
     python -m neco.train --dataset flowers102 --experiment mobilenetv1 --amp
-
-CIFAR-10 uses a seeded, stratified 45,000/5,000 training/validation split, SGD, and learning-rate drops after epochs 100, 150, and 180. Flowers102 uses the official splits, 224×224 inputs, AdamW, five warmup epochs, and cosine decay. Both recipes default to 200 epochs with validation every five. CIFAR-10 tests the last checkpoint. Flowers102 tests the checkpoint with the highest validation Top-1 accuracy.
 
 Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison.
 

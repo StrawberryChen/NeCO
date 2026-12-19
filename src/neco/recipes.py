@@ -42,6 +42,10 @@ RECIPES = {
         optimizer="sgd", batch_size=128, lr=0.1, weight_decay=1e-4, best_checkpoint=False,
         momentum=0.9, milestones=(100, 150, 180),
     ),
+    "cifar-adamw": TrainingRecipe(
+        optimizer="adamw", batch_size=128, lr=5e-4, weight_decay=0.05, best_checkpoint=True,
+        warmup_epochs=5, min_lr=1e-6, grad_clip=1.0, channels_last=True,
+    ),
     "flowers-adamw": TrainingRecipe(
         optimizer="adamw", batch_size=32, lr=5e-4, weight_decay=0.05, best_checkpoint=True,
         warmup_epochs=5, min_lr=1e-6, grad_clip=1.0, channels_last=True,

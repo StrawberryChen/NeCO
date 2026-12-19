@@ -1,7 +1,8 @@
-"""CIFAR-10 and Flowers102 data preparation."""
+"""Dataset registration and reproducible train, validation, and test splits."""
 
 import random
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 import numpy as np
@@ -11,19 +12,26 @@ from torchvision import datasets, transforms
 from torchvision.transforms import InterpolationMode
 
 
-def _cifar10(root, *, image_size, split_seed):
-    train_transform = transforms.Compose([
+def _cifar(root, *, image_size, split_seed, dataset_name, normalization=None):
+    dataset_type = getattr(datasets, dataset_name)
+    train_ops = [
         transforms.RandomCrop(image_size, padding=4), transforms.RandomHorizontalFlip(), transforms.ToTensor(),
-    ])
-    eval_transform = transforms.ToTensor()
-    train_data = datasets.CIFAR10(root, train=True, transform=train_transform, download=True)
-    val_data = datasets.CIFAR10(root, train=True, transform=eval_transform)
-    test_data = datasets.CIFAR10(root, train=False, transform=eval_transform, download=True)
+    ]
+    eval_ops = [transforms.ToTensor()]
+    if normalization is not None:
+        normalize = transforms.Normalize(*normalization)
+        train_ops.append(normalize)
+        eval_ops.append(normalize)
+    train_transform = transforms.Compose(train_ops)
+    eval_transform = transforms.Compose(eval_ops)
+    train_data = dataset_type(root, train=True, transform=train_transform, download=True)
+    val_data = dataset_type(root, train=True, transform=eval_transform)
+    test_data = dataset_type(root, train=False, transform=eval_transform, download=True)
 
     rng = np.random.default_rng(split_seed)
     targets = np.asarray(train_data.targets)
     train_indices, val_indices = [], []
-    for class_id in range(10):
+    for class_id in np.unique(targets):
         indices = rng.permutation(np.flatnonzero(targets == class_id))
         n_val = len(indices) // 10
         val_indices.extend(indices[:n_val].tolist())
@@ -31,8 +39,7 @@ def _cifar10(root, *, image_size, split_seed):
     return Subset(train_data, train_indices), Subset(val_data, val_indices), test_data
 
 
-def _flowers102(root, *, image_size, split_seed):
-    # Flowers102 uses official splits, independent of the CIFAR holdout seed.
+def _image_transforms(image_size):
     normalize = transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
     train_transform = transforms.Compose([
         transforms.RandomResizedCrop(image_size, scale=(0.08, 1.0), interpolation=InterpolationMode.BICUBIC),
@@ -47,11 +54,29 @@ def _flowers102(root, *, image_size, split_seed):
         transforms.ToTensor(),
         normalize,
     ])
+    return train_transform, eval_transform
+
+
+def _official_image_splits(root, *, image_size, split_seed, dataset_name, **dataset_options):
+    dataset_type = getattr(datasets, dataset_name)
+    train_transform, eval_transform = _image_transforms(image_size)
     return tuple(
-        datasets.Flowers102(root, split=split, download=True,
-                           transform=train_transform if split == "train" else eval_transform)
+        dataset_type(root, split=split, download=True,
+                     transform=train_transform if split == "train" else eval_transform, **dataset_options)
         for split in ("train", "val", "test")
     )
+
+
+def _food101(root, *, image_size, split_seed):
+    train_transform, eval_transform = _image_transforms(image_size)
+    train_data = datasets.Food101(root, split="train", download=True, transform=train_transform)
+    val_data = datasets.Food101(root, split="train", transform=eval_transform)
+    test_data = datasets.Food101(root, split="test", download=True, transform=eval_transform)
+
+    # Retain the previous Food101 protocol, holding out 10% of the official training set.
+    train_count = len(train_data) - len(train_data) // 10
+    indices = torch.randperm(len(train_data), generator=torch.Generator().manual_seed(split_seed)).tolist()
+    return Subset(train_data, indices[:train_count]), Subset(val_data, indices[train_count:]), test_data
 
 
 @dataclass(frozen=True)
@@ -65,9 +90,19 @@ class DatasetSpec:
 
 
 DATASETS = {
-    "cifar10": DatasetSpec(_cifar10, num_classes=10, image_size=32, recipe="cifar-sgd",
+    "cifar10": DatasetSpec(partial(_cifar, dataset_name="CIFAR10"), num_classes=10, image_size=32, recipe="cifar-sgd",
                            small_image_stem=True, fixed_image_size=True),
-    "flowers102": DatasetSpec(_flowers102, num_classes=102, image_size=224, recipe="flowers-adamw"),
+    "cifar100": DatasetSpec(
+        partial(_cifar, dataset_name="CIFAR100", normalization=((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))),
+        num_classes=100, image_size=32, recipe="cifar-adamw", small_image_stem=True, fixed_image_size=True,
+    ),
+    "flowers102": DatasetSpec(partial(_official_image_splits, dataset_name="Flowers102"),
+                              num_classes=102, image_size=224, recipe="flowers-adamw"),
+    "fgvc-aircraft": DatasetSpec(partial(_official_image_splits, dataset_name="FGVCAircraft", annotation_level="variant"),
+                                 num_classes=100, image_size=224, recipe="flowers-adamw"),
+    "dtd": DatasetSpec(partial(_official_image_splits, dataset_name="DTD", partition=1),
+                       num_classes=47, image_size=224, recipe="flowers-adamw"),
+    "food101": DatasetSpec(_food101, num_classes=101, image_size=224, recipe="flowers-adamw"),
 }
 
 
