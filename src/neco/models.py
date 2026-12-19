@@ -9,7 +9,7 @@ from torch import nn
 from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
-from .layers import CompactNeCOConv2d, NeCOConv2d
+from .layers import CompactNeCOConv2d, LearnableSoftsign, NeCOConv2d
 from .replace import replace_conv2d
 
 
@@ -207,7 +207,9 @@ def neco_resnet18_original_init_compact_soma(num_classes, *, cifar=False):
     return model
 
 
-def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=False, trainable_soma_theta=True):
+def neco_resnet18_original_init_linear_dendrites_fused(
+    num_classes, *, cifar=False, trainable_soma_theta=True, synaptic_softsign=False,
+):
     """Train one channel projection from the baseline's composed initial weights."""
     model = neco_resnet18_original_init_linear_dendrites(
         num_classes, cifar=cifar, trainable_soma_theta=trainable_soma_theta
@@ -228,6 +230,10 @@ def neco_resnet18_original_init_linear_dendrites_fused(num_classes, *, cifar=Fal
                     projection.bias.add_(second.bias)
                 module.synapse_proj = nn.Identity()
                 module.neuron_synapse_weight = projection
+                if synaptic_softsign:
+                    module.synapse_act = LearnableSoftsign(
+                        projection.in_channels, device=projection.weight.device, dtype=projection.weight.dtype,
+                    )
     return model
 
 
@@ -317,6 +323,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-silu": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites_fused, trainable_soma_theta=False)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-softsign": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused, synaptic_softsign=True)
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

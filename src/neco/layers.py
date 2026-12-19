@@ -6,6 +6,18 @@ import torch
 from torch import nn
 
 
+class LearnableSoftsign(nn.Module):
+    """Apply signed saturation with an independent positive scale per channel."""
+
+    def __init__(self, channels, *, device=None, dtype=None):
+        super().__init__()
+        self.log_alpha = nn.Parameter(torch.zeros(channels, device=device, dtype=dtype))
+
+    def forward(self, x):
+        alpha = self.log_alpha.exp().view(1, -1, 1, 1)
+        return x / (1 + alpha * x.abs())
+
+
 class NeCOConv2d(nn.Module):
     """Map synaptic responses to dendrites, integrate, then apply somatic gating."""
 

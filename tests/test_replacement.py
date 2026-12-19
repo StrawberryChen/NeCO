@@ -6,7 +6,7 @@ from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
 from neco import NeCOConv2d, replace_conv2d
-from neco.layers import CompactNeCOConv2d
+from neco.layers import CompactNeCOConv2d, LearnableSoftsign
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
 
 
@@ -451,6 +451,53 @@ class ReplacementTests(unittest.TestCase):
 
             images = torch.randn(2, 3, 224, 224)
             torch.testing.assert_close(fused(images), baseline(images))
+
+    def test_fused_softsign_only_adds_trainable_input_saturation(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused"
+        torch.manual_seed(42)
+        baseline = MODELS[name].build(102).eval()
+        baseline_rng = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS[f"{name}-softsign"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), baseline_rng))
+
+        baseline_state = baseline.state_dict()
+        model_state = model.state_dict()
+        operators = {path: layer for path, layer in model.named_modules() if isinstance(layer, NeCOConv2d)}
+        self.assertEqual(len(operators), 16)
+        self.assertEqual(model_state.keys() - baseline_state.keys(),
+                         {f"{path}.synapse_act.log_alpha" for path in operators})
+        for key, value in baseline_state.items():
+            self.assertTrue(torch.equal(value, model_state[key]), key)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 1_509_606)
+
+        for operator in operators.values():
+            self.assertIsInstance(operator.synapse_proj, nn.Identity)
+            self.assertIsInstance(operator.synapse_act, LearnableSoftsign)
+            self.assertIsInstance(operator.dendrite_act, nn.Identity)
+            self.assertEqual(operator.synapse_act.log_alpha.shape, (operator.neuron_synapse_weight.in_channels,))
+            self.assertTrue(operator.synapse_act.log_alpha.requires_grad)
+            self.assertTrue(torch.all(operator.synapse_act.log_alpha == 0))
+
+        operator = operators["layer1.0.conv1"]
+        with torch.no_grad():
+            operator.synapse_act.log_alpha.copy_(torch.linspace(-1, 1, 64))
+            sample = torch.randn(2, 64, 8, 8)
+            alpha = operator.synapse_act.log_alpha.exp().view(1, -1, 1, 1)
+            synaptic = sample / (1 + alpha * sample.abs())
+            integrated = operator.dendrite_spatial(operator.neuron_synapse_weight(synaptic))
+            expected = integrated * torch.sigmoid(integrated - operator.soma_theta.view(1, -1, 1, 1))
+            torch.testing.assert_close(operator(sample), expected)
+
+        model.train()
+        logits = model(torch.randn(2, 3, 32, 32))
+        self.assertEqual(logits.shape, (2, 102))
+        logits.square().mean().backward()
+        for operator in operators.values():
+            grad = operator.synapse_act.log_alpha.grad
+            self.assertIsNotNone(grad)
+            self.assertTrue(torch.isfinite(grad).all())
+            self.assertGreater(torch.count_nonzero(grad).item(), 0)
 
     def test_resnet18_original_init_matches_neco_on_shared_layers(self):
         for classes, cifar in ((102, False), (10, True)):
