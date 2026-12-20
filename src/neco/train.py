@@ -51,7 +51,7 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--amp", action="store_true", help="Enable CUDA autocast during training.")
     parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="disabled")
-    parser.add_argument("--project", default="neco-vision")
+    parser.add_argument("--project", help="W&B project name. Defaults to neco-vision-<dataset>.")
     args = parser.parse_args(argv)
     if args.evaluate_checkpoint is not None:
         return args
@@ -66,6 +66,7 @@ def parse_args(argv=None):
         args.model = args.model or "neco-resnet18"
 
     dataset = DATASETS[args.dataset]
+    args.project = args.project or f"neco-vision-{args.dataset}"
     args.recipe = args.recipe or dataset.recipe
     if args.batch_size is None:
         args.batch_size = RECIPES[args.recipe].batch_size
@@ -345,7 +346,8 @@ def main(argv=None):
             saved = json.loads(result_path.read_text(encoding="utf-8"))["config"]
             saved.setdefault("recipe", DATASETS[args.dataset].recipe)
             saved.setdefault("model", saved.get("variant"))
-            if any(saved.get(key) != value for key, value in variant_config.items()):
+            # The W&B destination can change without invalidating completed training results.
+            if any(saved.get(key) != value for key, value in variant_config.items() if key != "project"):
                 raise ValueError(f"Saved configuration differs in {result_path}. Choose another --output-dir.")
             print(f"Skip completed variant: {variant}", flush=True)
         else:

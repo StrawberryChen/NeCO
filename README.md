@@ -91,7 +91,7 @@ Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--mod
     python -m neco.train --dataset flowers102 --experiment neconet18-ablation --amp
     python -m neco.train --dataset flowers102 --experiment mobilenetv1 --amp
 
-Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison.
+Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison. By default, W&B uses a separate project for each dataset (`neco-vision-flowers102`, `neco-vision-fgvc-aircraft`, and so on). Pass `--project NAME` to override the destination explicitly.
 
 To regenerate local test metrics for a completed run, pass `--evaluate-checkpoint` and the saved `best.pth` or `final.pth` path. The command reads the configuration and validation history from the run directory and evaluates the saved weights.
 

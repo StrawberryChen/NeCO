@@ -10,7 +10,7 @@ from torchvision.models import resnet18
 from torchvision.models.resnet import BasicBlock
 
 from .layers import (
-    CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, NeCOConv2d,
+    CompactNeCOConv2d, LearnableSoftsign, LocalBackgroundSpatialConv2d, LocalMembraneSpatialConv2d, NeCOConv2d,
     OptimizedLocalMembraneSpatialConv2d, OptimizedSummedLocalMembraneSpatialConv2d,
     SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
 )
@@ -271,6 +271,15 @@ def neco_resnet18_original_init_linear_dendrites_fused_temporal(num_classes, *, 
     return model
 
 
+def neco_resnet18_original_init_linear_dendrites_fused_local_background(num_classes, *, cifar=False):
+    """Add zero-initialized relative background modulation within each existing spatial window."""
+    model = neco_resnet18_original_init_linear_dendrites_fused(num_classes, cifar=cifar)
+    for module in model.modules():
+        if isinstance(module, NeCOConv2d):
+            module.dendrite_spatial = LocalBackgroundSpatialConv2d(module.dendrite_spatial)
+    return model
+
+
 def _spatial_conv(channels, stride):
     return nn.Conv2d(channels, channels, 3, stride=stride, padding=1, groups=channels, bias=False)
 
@@ -378,6 +387,9 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-temporal": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused_temporal
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-local-background": ModelSpec(
+        neco_resnet18_original_init_linear_dendrites_fused_local_background
     ),
     "relu-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu")),
     "relu-no-gate": ModelSpec(partial(OriginalNeCONet18, activation="relu", disable_soma_gate=True)),

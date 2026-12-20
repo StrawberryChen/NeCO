@@ -1,3 +1,4 @@
+import math
 import unittest
 
 import torch
@@ -7,7 +8,8 @@ from torchvision.models.resnet import BasicBlock
 
 from neco import NeCOConv2d, replace_conv2d
 from neco.layers import (
-    CompactNeCOConv2d, LearnableSoftsign, LocalMembraneSpatialConv2d, OptimizedLocalMembraneSpatialConv2d,
+    CompactNeCOConv2d, LearnableSoftsign, LocalBackgroundSpatialConv2d, LocalMembraneSpatialConv2d,
+    OptimizedLocalMembraneSpatialConv2d,
     OptimizedSummedLocalMembraneSpatialConv2d, SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
 )
 from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
@@ -756,6 +758,53 @@ class ReplacementTests(unittest.TestCase):
         with torch.inference_mode():
             images = torch.randn(2, 3, 224, 224).contiguous(memory_format=torch.channels_last)
             torch.testing.assert_close(optimized(images), original(images), rtol=1e-5, atol=1e-6)
+
+    def test_local_background_starts_from_fused_initial_state(self):
+        name = "neco-resnet18-original-init-linear-dendrites-fused"
+        torch.manual_seed(42)
+        reference = MODELS[name].build(102).eval()
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(42)
+        model = MODELS[f"{name}-local-background"].build(102).eval()
+        self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
+        reference_state = reference.state_dict()
+        model_state = model.state_dict()
+        layers = {path: layer for path, layer in model.named_modules()
+                  if isinstance(layer, LocalBackgroundSpatialConv2d)}
+        self.assertEqual(len(layers), 16)
+        self.assertEqual(model_state.keys() - reference_state.keys(), {f"{path}.gamma" for path in layers})
+        for key, value in reference_state.items():
+            self.assertTrue(torch.equal(value, model_state[key]), key)
+        self.assertEqual(sum(p.numel() for p in model.parameters()), 1_510_054)
+        for layer in layers.values():
+            self.assertTrue(torch.all(layer.gamma == 0))
+        with torch.inference_mode():
+            images = torch.randn(2, 3, 224, 224)
+            torch.testing.assert_close(model(images), reference(images), rtol=0, atol=0)
+
+        model.train()
+        model(torch.randn(2, 3, 32, 32)).square().mean().backward()
+        for layer in layers.values():
+            self.assertTrue(layer.gamma.requires_grad)
+            self.assertTrue(torch.isfinite(layer.gamma.grad).all())
+            self.assertGreater(torch.count_nonzero(layer.gamma.grad).item(), 0)
+
+    def test_local_background_matches_eight_other_responses_in_each_window(self):
+        reference = nn.Conv2d(2, 2, 3, stride=(2, 1), padding=1, groups=2, bias=True).double()
+        layer = LocalBackgroundSpatialConv2d(reference)
+        with torch.no_grad():
+            layer.gamma.copy_(torch.tensor([0.5, -0.25]))
+        x = torch.randn(2, 2, 7, 9, dtype=torch.float64)
+        padded = nn.functional.pad(x, (1, 1, 1, 1))
+        expected = torch.empty(2, 2, 4, 9, dtype=torch.float64)
+        for row in range(4):
+            for col in range(9):
+                patch = padded[:, :, 2 * row:2 * row + 3, col:col + 3].flatten(2)
+                background = (patch.sum(dim=2, keepdim=True) - patch) / 8
+                response = math.log(2) - nn.functional.softplus(-(patch - background))
+                adjusted = patch + layer.gamma.view(1, -1, 1) * response
+                expected[:, :, row, col] = (adjusted * reference.weight.flatten(1)).sum(dim=2) + reference.bias
+        torch.testing.assert_close(layer(x), expected, rtol=1e-10, atol=1e-10)
 
     def test_temporal_scan_matches_the_row_major_recurrence(self):
         reference = nn.Conv2d(2, 2, 3, stride=(2, 1), padding=1, groups=2, bias=False).double()

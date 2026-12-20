@@ -49,10 +49,20 @@ class _DepthwiseSpatialIntegration(nn.Module):
         patches = patches.unfold(1, (kh - 1) * dh + 1, sh).unfold(2, (kw - 1) * dw + 1, sw)
         return patches[..., ::dh, ::dw]
 
-    def integrate_gated_patches(self, patches, gates, bias):
-        gated_patches = (gates * patches).flatten(3).permute(0, 3, 1, 2)
+    def neighborhood_sum(self, x, patches):
+        if self.dilation == (1, 1) and all(pad <= size // 2 for pad, size in zip(self.padding, self.kernel_size)):
+            # A divisor of one turns average pooling into a neighborhood sum.
+            total = F.avg_pool2d(x, self.kernel_size, self.stride, self.padding, divisor_override=1)
+            return total.permute(0, 2, 3, 1)[..., None, None]
+        return patches.sum(dim=(-2, -1), keepdim=True)
+
+    def integrate_patches(self, patches, bias):
+        patches = patches.flatten(3).permute(0, 3, 1, 2)
         weight = self.weight.reshape(self.out_channels, math.prod(self.kernel_size), 1, 1)
-        return F.conv2d(gated_patches, weight, bias, groups=self.groups)
+        return F.conv2d(patches, weight, bias, groups=self.groups)
+
+    def integrate_gated_patches(self, patches, gates, bias):
+        return self.integrate_patches(gates * patches, bias)
 
 
 class LocalMembraneSpatialConv2d(_DepthwiseSpatialIntegration):
@@ -117,14 +127,32 @@ class OptimizedSummedLocalMembraneSpatialConv2d(SummedLocalMembraneSpatialConv2d
 
     def forward(self, x):
         patches = self.neighborhood_views(x)
-        if self.dilation == (1, 1) and all(pad <= size // 2 for pad, size in zip(self.padding, self.kernel_size)):
-            # A divisor of one turns average pooling into a neighborhood sum.
-            neighborhood_sum = F.avg_pool2d(x, self.kernel_size, self.stride, self.padding, divisor_override=1)
-            neighborhood_sum = neighborhood_sum.permute(0, 2, 3, 1)[..., None, None]
-        else:
-            neighborhood_sum = patches.sum(dim=(-2, -1), keepdim=True)
-        gates = 1 + self.membrane_modulation(neighborhood_sum)
+        gates = 1 + self.membrane_modulation(self.neighborhood_sum(x, patches))
         return self.integrate_gated_patches(patches, gates, self.bias)
+
+
+class LocalBackgroundSpatialConv2d(_DepthwiseSpatialIntegration):
+    """Adjust each response relative to the other positions in its own spatial window."""
+
+    def __init__(self, reference):
+        super().__init__(reference)
+        self.positions = math.prod(self.kernel_size)
+        if self.positions < 2:
+            raise ValueError("Local background modulation requires at least two spatial positions")
+        self.gamma = nn.Parameter(reference.weight.new_zeros(self.out_channels))
+
+    def forward(self, x):
+        integrated = F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
+        x = x.to(dtype=integrated.dtype)
+        patches = self.neighborhood_views(x)
+        total = self.neighborhood_sum(x, patches)
+        deviation = (self.positions * patches - total) / (self.positions - 1)
+        # The signed asymmetric response is log(2) - softplus(-deviation), with beta fixed to one.
+        adjustment = math.log(2) - F.softplus(-deviation)
+        correction = self.integrate_patches(adjustment, None)
+        # Gamma is common to the entire channel, so it can be applied after the linear reduction.
+        gamma = self.gamma.to(dtype=correction.dtype).view(1, -1, 1, 1)
+        return integrated + gamma * correction
 
 
 class TemporalIntegrationSpatialConv2d(nn.Module):

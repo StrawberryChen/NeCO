@@ -47,6 +47,12 @@ class TrainEntryPointTests(unittest.TestCase):
         self.assertIsNone(args.model)
         self.assertEqual((args.variant, args.recipe, args.image_size), ("resnet18", "cifar-sgd", 32))
 
+    def test_wandb_projects_default_to_dataset_and_allow_explicit_overrides(self):
+        for dataset in DATASETS:
+            with self.subTest(dataset=dataset):
+                self.assertEqual(parse_args(["--dataset", dataset]).project, f"neco-vision-{dataset}")
+        self.assertEqual(parse_args(["--dataset", "dtd", "--project", "custom-project"]).project, "custom-project")
+
     def test_new_dataset_and_model_can_use_the_shared_runner(self):
         def splits(root, *, image_size, split_seed):
             data = TensorDataset(torch.zeros(2, 3, image_size, image_size), torch.tensor([0, 1]))
@@ -78,6 +84,8 @@ class TrainEntryPointTests(unittest.TestCase):
             result = json.loads((output / "sample-model" / "result.json").read_text())
             self.assertEqual(result["config"]["model"], "sample-model")
             self.assertEqual(result["config"]["recipe"], "flowers-adamw")
+            self.assertEqual(result["config"]["project"], "neco-vision-sample-data")
+            self.assertEqual(wandb.init.call_args.kwargs["project"], "neco-vision-sample-data")
             self.assertEqual(result["test_epoch"], 1)
             self.assertEqual(run.summary.values["test_top1"], result["test"]["top1"])
             self.assertEqual(run.summary.values["best_val_epoch"], 1)
@@ -85,6 +93,13 @@ class TrainEntryPointTests(unittest.TestCase):
             self.assertTrue(checkpoint.is_file())
 
             result_path = output / "sample-model" / "result.json"
+            legacy_result = json.loads(result_path.read_text())
+            legacy_result["config"]["project"] = "neco-vision"
+            result_path.write_text(json.dumps(legacy_result))
+            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+                main(cli)
+            wandb.init.assert_called_once()
+            self.assertEqual(stream.getvalue().count("Skip completed variant: sample-model"), 2)
             result_path.unlink()
             (output / "summary.csv").unlink()
             with patch("neco.train.run_epoch", wraps=run_epoch) as checked_epoch:
