@@ -42,8 +42,10 @@ Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102.
 | `fgvc-aircraft` | 100 | 224×224 | Official train / val / test (10,000 total) | `flowers-adamw` | 32 |
 | `dtd` | 47 | 224×224 | 1,880 / 1,880 / 1,880 | `flowers-adamw` | 32 |
 | `food101` | 101 | 224×224 | 68,175 / 7,575 / 25,250 | `flowers-adamw` | 32 |
+| `stanford-cars` | 196 | 224×224 | 7,329 / 815 / 8,041 | `flowers-adamw` | 32 |
+| `stanford-dogs` | 120 | 224×224 | 10,800 / 1,200 / 8,580 | `flowers-adamw` | 32 |
 
-CIFAR-10/100 use stratified validation holdouts with the CIFAR stem. CIFAR-100 follows the earlier normalized CIFAR-100 training protocol. Flowers102, FGVC-Aircraft (variant labels), and DTD (official partition 1) use their official splits. Food101 uses a seeded 90/10 holdout of its official training split and the official test split. `--split-seed` defaults to 42 and controls the holdouts independently of model initialization. The 224×224 datasets share ImageNet normalization, training augmentation, and evaluation preprocessing. All datasets download through torchvision and can be cached under `--data-root`.
+CIFAR-10/100 use stratified validation holdouts with the CIFAR stem. CIFAR-100 follows the earlier normalized CIFAR-100 training protocol. Flowers102, FGVC-Aircraft (variant labels), and DTD (official partition 1) use their official splits. Food101 uses a seeded 90/10 holdout of its official training split and the official test split. Stanford Cars and Stanford Dogs hold out 10% of the official training split by stratified sampling and retain the official test split. They use the [Stanford Cars](https://huggingface.co/datasets/tanganke/stanford_cars) and [Stanford Dogs](https://huggingface.co/datasets/RMASD/stanford-dogs) mirrors on Hugging Face, respectively, with the `datasets` package included in the experiments extra. `--split-seed` defaults to 42 and controls the holdouts independently of model initialization. The 224×224 datasets share ImageNet normalization, training augmentation, and evaluation preprocessing. Downloads are cached under `--data-root`.
 
 ### Training recipes
 
@@ -79,6 +81,8 @@ Compare `--model neco-resnet18-original-init-linear-dendrites-softmax-block-relu
 
 Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--model neco-resnet18-original-init-linear-dendrites` at the same seed to isolate training with one projection versus two. The fused model composes the two initial affine maps before training and keeps the trainable somatic gate. The models start with the same effective mapping up to floating-point rounding.
 
+The fused width variants `neco-resnet18-original-init-linear-dendrites-fused-width1.5` and `neco-resnet18-original-init-linear-dendrites-fused-width2` scale the four residual stages to 96/192/384/768 or 128/256/512/1024 channels. Both retain the 64-channel stem, two blocks per stage, fused initialization and trainable somatic thresholds. On FGVC-Aircraft they contain 3,300,708 and 5,786,276 parameters, respectively.
+
 ## Run a comparison
 
 | Experiment | Variants |
@@ -86,10 +90,12 @@ Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--mod
 | `resnet18-replacement` | Standard ResNet18 and ResNet18 with 16 residual-branch convolutions replaced by NeCO |
 | `neconet18-ablation` | Original NeCONet18 with ReLU or sigmoid, each with and without somatic gating |
 | `mobilenetv1` | MobileNetV1, BSConv-U MobileNetV1, and MobileNetV1 with whole units replaced by NeCO (`hidden_ratio=0.5`) |
+| `neco-width` | Fused NeCO-ResNet18 at 1×, 1.5×, and 2× residual-stage width |
 
     python -m neco.train --dataset cifar10 --experiment resnet18-replacement
     python -m neco.train --dataset flowers102 --experiment neconet18-ablation --amp
     python -m neco.train --dataset flowers102 --experiment mobilenetv1 --amp
+    python -m neco.train --dataset fgvc-aircraft --experiment neco-width --amp --wandb-mode online
 
 Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison. By default, W&B uses a separate project for each dataset (`neco-vision-flowers102`, `neco-vision-fgvc-aircraft`, and so on). Pass `--project NAME` to override the destination explicitly.
 

@@ -3,11 +3,12 @@
 import random
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, transforms
 from torchvision.transforms import InterpolationMode
 
@@ -79,6 +80,37 @@ def _food101(root, *, image_size, split_seed):
     return Subset(train_data, indices[:train_count]), Subset(val_data, indices[train_count:]), test_data
 
 
+class _HuggingFaceImages(Dataset):
+    def __init__(self, data, transform):
+        self.data = data
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.data)
+
+    def __getitem__(self, index):
+        item = self.data[index]
+        return self.transform(item["image"].convert("RGB")), int(item["label"])
+
+
+def _stanford(root, *, image_size, split_seed, dataset_name, data_files, num_classes):
+    from datasets import ClassLabel, Image, load_dataset
+
+    # Restrict downloads to clean train/test images, including in the Cars repository.
+    data = load_dataset(dataset_name, data_files=data_files, cache_dir=str(Path(root) / "huggingface"))
+    train_data = data["train"].cast_column("image", Image())
+    test_data = data["test"].cast_column("image", Image())
+    if not isinstance(train_data.features["label"], ClassLabel):
+        train_data = train_data.cast_column("label", ClassLabel(num_classes=num_classes))
+    split = train_data.train_test_split(test_size=0.1, seed=split_seed, stratify_by_column="label")
+    train_transform, eval_transform = _image_transforms(image_size)
+    return (
+        _HuggingFaceImages(split["train"], train_transform),
+        _HuggingFaceImages(split["test"], eval_transform),
+        _HuggingFaceImages(test_data, eval_transform),
+    )
+
+
 @dataclass(frozen=True)
 class DatasetSpec:
     splits: Callable
@@ -103,6 +135,16 @@ DATASETS = {
     "dtd": DatasetSpec(partial(_official_image_splits, dataset_name="DTD", partition=1),
                        num_classes=47, image_size=224, recipe="flowers-adamw"),
     "food101": DatasetSpec(_food101, num_classes=101, image_size=224, recipe="flowers-adamw"),
+    "stanford-cars": DatasetSpec(
+        partial(_stanford, dataset_name="tanganke/stanford_cars",
+                data_files={"train": "data/train-*.parquet", "test": "data/test-*.parquet"}, num_classes=196),
+        num_classes=196, image_size=224, recipe="flowers-adamw",
+    ),
+    "stanford-dogs": DatasetSpec(
+        partial(_stanford, dataset_name="RMASD/stanford-dogs",
+                data_files={"train": "train.parquet", "test": "test.parquet"}, num_classes=120),
+        num_classes=120, image_size=224, recipe="flowers-adamw",
+    ),
 }
 
 

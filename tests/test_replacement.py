@@ -12,7 +12,9 @@ from neco.layers import (
     OptimizedLocalMembraneSpatialConv2d,
     OptimizedSummedLocalMembraneSpatialConv2d, SummedLocalMembraneSpatialConv2d, TemporalIntegrationSpatialConv2d,
 )
-from neco.models import MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18
+from neco.models import (
+    MODELS, OriginalNeCONet18, mobilenet_v1, neco_resnet18, neco_resnet18_original_init_linear_dendrites,
+)
 
 
 class ReplacementTests(unittest.TestCase):
@@ -456,6 +458,41 @@ class ReplacementTests(unittest.TestCase):
 
             images = torch.randn(2, 3, 224, 224)
             torch.testing.assert_close(fused(images), baseline(images))
+
+    def test_wide_fused_models_keep_the_stem_and_compose_the_initial_projections(self):
+        base_name = "neco-resnet18-original-init-linear-dendrites-fused"
+        torch.manual_seed(42)
+        baseline = MODELS[base_name].build(100)
+        for width, name, expected_params in (
+            (1.5, f"{base_name}-width1.5", 3_300_708),
+            (2.0, f"{base_name}-width2", 5_786_276),
+        ):
+            with self.subTest(width=width), torch.inference_mode():
+                torch.manual_seed(42)
+                unfused = neco_resnet18_original_init_linear_dendrites(100, width_multiplier=width).eval()
+                torch.manual_seed(42)
+                model = MODELS[name].build(100).eval()
+                self.assertEqual(sum(p.numel() for p in model.parameters()), expected_params)
+                torch.testing.assert_close(model.conv1.weight, baseline.conv1.weight, rtol=0, atol=0)
+                self.assertEqual(model.conv1.out_channels, 64)
+                self.assertEqual(model.conv1.kernel_size, (7, 7))
+                self.assertEqual(model.fc.in_features, int(512 * width))
+                self.assertEqual(model.fc.out_features, 100)
+                for index, channels in enumerate((64, 128, 256, 512), start=1):
+                    stage = getattr(model, f"layer{index}")
+                    self.assertEqual(len(stage), 2)
+                    self.assertEqual(stage[0].downsample[0].out_channels, int(channels * width))
+                    self.assertEqual(stage[0].conv1.dendrite_spatial.out_channels, int(channels * width))
+                    for block in stage:
+                        self.assertIsInstance(block.relu, nn.Identity)
+                        for operator in (block.conv1, block.conv2):
+                            self.assertIsInstance(operator.synapse_proj, nn.Identity)
+                            self.assertIsInstance(operator.synapse_act, nn.Identity)
+                            self.assertIsInstance(operator.dendrite_act, nn.Identity)
+                            self.assertTrue(operator.soma_theta.requires_grad)
+                            self.assertTrue(torch.all(operator.soma_theta == 0))
+                sample = torch.randn(2, 3, 224, 224)
+                torch.testing.assert_close(model(sample), unfused(sample))
 
     def test_fused_softsign_only_adds_trainable_input_saturation(self):
         name = "neco-resnet18-original-init-linear-dendrites-fused"

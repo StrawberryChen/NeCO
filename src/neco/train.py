@@ -26,6 +26,11 @@ SUITES = {
         "relu-gate", "relu-no-gate", "sigmoid-gate", "sigmoid-no-gate",
     ),
     "mobilenetv1": ("mobilenetv1", "bsconv-u-mobilenetv1", "neco-mobilenetv1"),
+    "neco-width": (
+        "neco-resnet18-original-init-linear-dendrites-fused",
+        "neco-resnet18-original-init-linear-dendrites-fused-width1.5",
+        "neco-resnet18-original-init-linear-dendrites-fused-width2",
+    ),
 }
 
 
@@ -47,7 +52,7 @@ def parse_args(argv=None):
     parser.add_argument("--image-size", type=int, help="Input image size. Defaults to the dataset size.")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--split-seed", type=int, default=42, help="Seed for the CIFAR and Food101 validation holdouts.")
+    parser.add_argument("--split-seed", type=int, default=42, help="Seed for validation holdouts.")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--amp", action="store_true", help="Enable CUDA autocast during training.")
     parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="disabled")

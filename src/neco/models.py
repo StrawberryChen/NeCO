@@ -7,7 +7,7 @@ from typing import Callable
 import torch
 from torch import nn
 from torchvision.models import resnet18
-from torchvision.models.resnet import BasicBlock
+from torchvision.models.resnet import BasicBlock, ResNet
 
 from .layers import (
     CompactNeCOConv2d, LearnableSoftsign, LocalBackgroundSpatialConv2d, LocalMembraneSpatialConv2d, NeCOConv2d,
@@ -17,8 +17,21 @@ from .layers import (
 from .replace import replace_conv2d
 
 
-def standard_resnet18(num_classes, *, cifar=False):
-    model = resnet18(weights=None, num_classes=num_classes)
+class _WideResNet18(ResNet):
+    def __init__(self, num_classes, width_multiplier):
+        self.width_multiplier = width_multiplier
+        super().__init__(BasicBlock, [2, 2, 2, 2], num_classes=num_classes)
+        self.fc = nn.Linear(int(512 * width_multiplier), num_classes)
+
+    def _make_layer(self, block, planes, blocks, stride=1, dilate=False):
+        return super()._make_layer(block, int(planes * self.width_multiplier), blocks, stride, dilate)
+
+
+def standard_resnet18(num_classes, *, cifar=False, width_multiplier=1.0):
+    if width_multiplier == 1.0:
+        model = resnet18(weights=None, num_classes=num_classes)
+    else:
+        model = _WideResNet18(num_classes, width_multiplier)
     if cifar:
         model.conv1 = nn.Conv2d(3, 64, 3, stride=1, padding=1, bias=False)
         model.maxpool = nn.Identity()
@@ -38,9 +51,10 @@ def official_bsconv_u_resnet18(num_classes, *, cifar=False):
 
 def neco_resnet18(
     num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False, block_relu=True,
+    width_multiplier=1.0,
 ):
     """Replace the 16 residual-branch convolutions of standard ResNet18."""
-    model = standard_resnet18(num_classes, cifar=cifar)
+    model = standard_resnet18(num_classes, cifar=cifar, width_multiplier=width_multiplier)
     paths = [
         f"layer{stage}.{block}.conv{conv}"
         for stage in range(1, 5)
@@ -78,7 +92,10 @@ class _OriginalNeCOBlock(nn.Module):
 class OriginalNeCONet18(nn.Module):
     """Original NeCONet18 architecture, with the DendriteNet10 parameter layout."""
 
-    def __init__(self, num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False):
+    def __init__(
+        self, num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False,
+        width_multiplier=1.0,
+    ):
         super().__init__()
         kernel, stride, padding = (3, 1, 1) if cifar else (7, 2, 3)
         self.conv1 = nn.Conv2d(3, 64, kernel, stride=stride, padding=padding, bias=False)
@@ -88,10 +105,11 @@ class OriginalNeCONet18(nn.Module):
 
         options = dict(hidden_ratio=hidden_ratio, activation=activation, disable_soma_gate=disable_soma_gate)
         inputs = 64
-        for stage, outputs in enumerate((64, 128, 256, 512), start=1):
+        for stage, channels in enumerate((64, 128, 256, 512), start=1):
+            outputs = int(channels * width_multiplier)
             stride = 1 if stage == 1 else 2
             downsample = None
-            if stride == 2:
+            if stride != 1 or inputs != outputs:
                 downsample = nn.Sequential(
                     nn.Conv2d(inputs, outputs, 1, stride=stride, bias=False),
                     nn.BatchNorm2d(outputs),
@@ -103,7 +121,7 @@ class OriginalNeCONet18(nn.Module):
             inputs = outputs
 
         self.avgpool = nn.AdaptiveAvgPool2d(1)
-        self.fc = nn.Linear(512, num_classes)
+        self.fc = nn.Linear(inputs, num_classes)
         nn.init.trunc_normal_(self.fc.weight, std=0.02)
         nn.init.zeros_(self.fc.bias)
 
@@ -114,10 +132,10 @@ class OriginalNeCONet18(nn.Module):
         return self.fc(self.avgpool(x).flatten(1))
 
 
-def _original_neco_initial_state(num_classes, *, cifar):
+def _original_neco_initial_state(num_classes, *, cifar, width_multiplier=1.0):
     # Sample the reference state without advancing the RNG for the comparison model.
     with torch.random.fork_rng(devices=[]):
-        return OriginalNeCONet18(num_classes, cifar=cifar).state_dict()
+        return OriginalNeCONet18(num_classes, cifar=cifar, width_multiplier=width_multiplier).state_dict()
 
 
 def resnet18_original_init(num_classes, *, cifar=False):
@@ -130,10 +148,12 @@ def resnet18_original_init(num_classes, *, cifar=False):
     return model
 
 
-def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu=False, block_relu=False):
+def neco_resnet18_original_init(
+    num_classes, *, cifar=False, dendrite_leaky_relu=False, block_relu=False, width_multiplier=1.0,
+):
     """Use DendriteNet10's initial weights in the replacement backbone."""
-    initial_state = _original_neco_initial_state(num_classes, cifar=cifar)
-    model = neco_resnet18(num_classes, cifar=cifar, block_relu=block_relu)
+    initial_state = _original_neco_initial_state(num_classes, cifar=cifar, width_multiplier=width_multiplier)
+    model = neco_resnet18(num_classes, cifar=cifar, block_relu=block_relu, width_multiplier=width_multiplier)
     model.load_state_dict(initial_state, strict=True)
     if dendrite_leaky_relu:
         for module in model.modules():
@@ -142,9 +162,11 @@ def neco_resnet18_original_init(num_classes, *, cifar=False, dendrite_leaky_relu
     return model
 
 
-def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False, block_relu=False):
+def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False, block_relu=False, width_multiplier=1.0):
     """Remove the synaptic ReLU from the dendritic Leaky ReLU variant."""
-    model = neco_resnet18_original_init(num_classes, cifar=cifar, dendrite_leaky_relu=True, block_relu=block_relu)
+    model = neco_resnet18_original_init(
+        num_classes, cifar=cifar, dendrite_leaky_relu=True, block_relu=block_relu, width_multiplier=width_multiplier
+    )
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
             module.synapse_act = nn.Identity()
@@ -153,10 +175,12 @@ def neco_resnet18_original_init_no_synapse_relu(num_classes, *, cifar=False, blo
 
 def neco_resnet18_original_init_linear_dendrites(
     num_classes, *, cifar=False, disable_soma_gate=False, trainable_soma_theta=True,
-    softmax_soma_gate=False, block_relu=False,
+    softmax_soma_gate=False, block_relu=False, width_multiplier=1.0,
 ):
     """Keep both projections and spatial integration linear, with optional somatic gating."""
-    model = neco_resnet18_original_init_no_synapse_relu(num_classes, cifar=cifar, block_relu=block_relu)
+    model = neco_resnet18_original_init_no_synapse_relu(
+        num_classes, cifar=cifar, block_relu=block_relu, width_multiplier=width_multiplier
+    )
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
             module.dendrite_act = nn.Identity()
@@ -213,10 +237,11 @@ def neco_resnet18_original_init_compact_soma(num_classes, *, cifar=False):
 
 def neco_resnet18_original_init_linear_dendrites_fused(
     num_classes, *, cifar=False, trainable_soma_theta=True, synaptic_softsign=False, synaptic_alpha_init=1.0,
+    width_multiplier=1.0,
 ):
     """Train one channel projection from the baseline's composed initial weights."""
     model = neco_resnet18_original_init_linear_dendrites(
-        num_classes, cifar=cifar, trainable_soma_theta=trainable_soma_theta
+        num_classes, cifar=cifar, trainable_soma_theta=trainable_soma_theta, width_multiplier=width_multiplier
     )
     # Allocating the new convolutions should not change the RNG state after model construction.
     with torch.random.fork_rng(devices=[]), torch.no_grad():
@@ -363,6 +388,12 @@ MODELS = {
     ),
     "neco-resnet18-original-init-linear-dendrites-fused": ModelSpec(
         neco_resnet18_original_init_linear_dendrites_fused
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-width1.5": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused, width_multiplier=1.5)
+    ),
+    "neco-resnet18-original-init-linear-dendrites-fused-width2": ModelSpec(
+        partial(neco_resnet18_original_init_linear_dendrites_fused, width_multiplier=2.0)
     ),
     "neco-resnet18-original-init-linear-dendrites-fused-silu": ModelSpec(
         partial(neco_resnet18_original_init_linear_dendrites_fused, trainable_soma_theta=False)

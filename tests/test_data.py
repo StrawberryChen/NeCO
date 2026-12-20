@@ -101,12 +101,59 @@ class DatasetTests(unittest.TestCase):
                 self.assertEqual(dataset[0][0].shape, (3, 224, 224))
             self.assertEqual(test._split, "test")
 
+    def test_stanford_datasets_hold_out_stratified_validation_and_keep_clean_test(self):
+        from datasets import ClassLabel, Dataset, Features, Image as HFImage, Value
+
+        features = Features({"image": HFImage(), "label": ClassLabel(num_classes=3), "id": Value("int32")})
+        train_data = Dataset.from_dict({
+            "image": [Image.new("L", (256, 280)) for _ in range(60)],
+            "label": [label for label in range(3) for _ in range(20)],
+            "id": list(range(60)),
+        }, features=features)
+        test_data = Dataset.from_dict({
+            "image": [Image.new("RGB", (256, 280)) for _ in range(3)],
+            "label": [0, 1, 2],
+            "id": [60, 61, 62],
+        }, features=features)
+
+        for name, repository, file_paths in (
+            ("stanford-cars", "tanganke/stanford_cars",
+             {"train": "data/train-*.parquet", "test": "data/test-*.parquet"}),
+            ("stanford-dogs", "RMASD/stanford-dogs", {"train": "train.parquet", "test": "test.parquet"}),
+        ):
+            with self.subTest(dataset=name), tempfile.TemporaryDirectory() as directory:
+                if name == "stanford-dogs":
+                    data = {
+                        "train": train_data.cast_column("image", HFImage(decode=False)).cast_column("label", Value("int64")),
+                        "test": test_data.cast_column("image", HFImage(decode=False)),
+                    }
+                else:
+                    data = {"train": train_data, "test": test_data}
+                with patch("datasets.load_dataset", return_value=data) as load:
+                    train, val, test = DATASETS[name].splits(directory, image_size=224, split_seed=42)
+                    repeat_train, repeat_val, _ = DATASETS[name].splits(directory, image_size=224, split_seed=42)
+                load.assert_called_with(repository, data_files=file_paths,
+                                        cache_dir=str(Path(directory) / "huggingface"))
+                self.assertEqual(tuple(map(len, (train, val, test))), (54, 6, 3))
+                self.assertEqual(list(train.data["id"]), list(repeat_train.data["id"]))
+                self.assertEqual(list(val.data["id"]), list(repeat_val.data["id"]))
+                self.assertFalse(set(train.data["id"]) & set(val.data["id"]))
+                self.assertEqual(set(train.data["id"]) | set(val.data["id"]), set(range(60)))
+                self.assertTrue(np.all(np.bincount(val.data["label"]) == 2))
+                self.assertEqual(list(test.data["id"]), [60, 61, 62])
+                for dataset in (train, val, test):
+                    image, label = dataset[0]
+                    self.assertEqual(image.shape, (3, 224, 224))
+                    self.assertTrue(0 <= label < 3)
+
     def test_new_datasets_select_correct_heads_stems_and_training_recipes(self):
         for name, classes, size, batch, recipe in (
             ("cifar100", 100, 32, 128, "cifar-adamw"),
             ("fgvc-aircraft", 100, 224, 32, "flowers-adamw"),
             ("dtd", 47, 224, 32, "flowers-adamw"),
             ("food101", 101, 224, 32, "flowers-adamw"),
+            ("stanford-cars", 196, 224, 32, "flowers-adamw"),
+            ("stanford-dogs", 120, 224, 32, "flowers-adamw"),
         ):
             with self.subTest(dataset=name):
                 args = parse_args(["--dataset", name, "--model", "neco-resnet18-original-init-linear-dendrites-fused"])
