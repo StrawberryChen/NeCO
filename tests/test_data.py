@@ -102,7 +102,7 @@ class DatasetTests(unittest.TestCase):
             self.assertEqual(test._split, "test")
 
     def test_stanford_datasets_hold_out_stratified_validation_and_keep_clean_test(self):
-        from datasets import ClassLabel, Dataset, Features, Image as HFImage, Value
+        from datasets import ClassLabel, Dataset, Features, Image as HFImage, Value, load_dataset
 
         features = Features({"image": HFImage(), "label": ClassLabel(num_classes=3), "id": Value("int32")})
         train_data = Dataset.from_dict({
@@ -129,10 +129,20 @@ class DatasetTests(unittest.TestCase):
                     }
                 else:
                     data = {"train": train_data, "test": test_data}
-                with patch("datasets.load_dataset", return_value=data) as load:
+                local_files = {}
+                for split, subset in data.items():
+                    path = Path(directory) / f"{split}.parquet"
+                    subset.to_parquet(path)
+                    local_files[split] = str(path)
+
+                def load_local_parquet(builder, *, data_files, cache_dir):
+                    return load_dataset(builder, data_files=local_files, cache_dir=cache_dir)
+
+                with patch("datasets.load_dataset", side_effect=load_local_parquet) as load:
                     train, val, test = DATASETS[name].splits(directory, image_size=224, split_seed=42)
                     repeat_train, repeat_val, _ = DATASETS[name].splits(directory, image_size=224, split_seed=42)
-                load.assert_called_with(repository, data_files=file_paths,
+                remote_files = {split: f"hf://datasets/{repository}/{path}" for split, path in file_paths.items()}
+                load.assert_called_with("parquet", data_files=remote_files,
                                         cache_dir=str(Path(directory) / "huggingface"))
                 self.assertEqual(tuple(map(len, (train, val, test))), (54, 6, 3))
                 self.assertEqual(list(train.data["id"]), list(repeat_train.data["id"]))

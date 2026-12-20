@@ -96,8 +96,9 @@ class _HuggingFaceImages(Dataset):
 def _stanford(root, *, image_size, split_seed, dataset_name, data_files, num_classes):
     from datasets import ClassLabel, Image, load_dataset
 
-    # Restrict downloads to clean train/test images, including in the Cars repository.
-    data = load_dataset(dataset_name, data_files=data_files, cache_dir=str(Path(root) / "huggingface"))
+    # Load only the clean parquet files; the Cars repository metadata also describes corruption splits.
+    parquet_files = {split: f"hf://datasets/{dataset_name}/{path}" for split, path in data_files.items()}
+    data = load_dataset("parquet", data_files=parquet_files, cache_dir=str(Path(root) / "huggingface"))
     train_data = data["train"].cast_column("image", Image())
     test_data = data["test"].cast_column("image", Image())
     if not isinstance(train_data.features["label"], ClassLabel):
