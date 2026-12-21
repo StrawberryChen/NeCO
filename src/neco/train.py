@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import os
 import platform
 import random
 from dataclasses import asdict
@@ -18,6 +19,9 @@ from tqdm.auto import tqdm
 from .data import DATASETS, build_loaders
 from .models import MODELS
 from .recipes import RECIPES
+
+
+COLAB_DRIVE = Path("/content/drive/MyDrive")
 
 
 SUITES = {
@@ -45,7 +49,8 @@ def parse_args(argv=None):
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--evaluate-checkpoint", type=Path,
                         help="Recover test results from a completed training run's checkpoint.")
-    parser.add_argument("--output-dir", type=Path, default=Path("runs"))
+    parser.add_argument("--output-dir", type=Path,
+                        help="Results directory. Defaults to MyDrive/NeCO/runs in Colab and runs locally.")
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--batch-size", type=int)
@@ -61,6 +66,14 @@ def parse_args(argv=None):
     if args.evaluate_checkpoint is not None:
         return args
     args.data_root = args.data_root or Path("data")
+    if args.output_dir is None:
+        if COLAB_DRIVE.is_dir():
+            args.output_dir = COLAB_DRIVE / "NeCO" / "runs"
+        elif any(key in os.environ for key in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_BACKEND_VERSION")):
+            parser.error("Mount Google Drive in a Colab cell with drive.mount('/content/drive'), "
+                         "or specify --output-dir explicitly.")
+        else:
+            args.output_dir = Path("runs")
     if args.variant:
         if args.model:
             parser.error("Choose --model or --variant, not both.")

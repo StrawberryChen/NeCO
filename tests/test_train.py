@@ -53,6 +53,17 @@ class TrainEntryPointTests(unittest.TestCase):
                 self.assertEqual(parse_args(["--dataset", dataset]).project, f"neco-vision-{dataset}")
         self.assertEqual(parse_args(["--dataset", "dtd", "--project", "custom-project"]).project, "custom-project")
 
+    def test_training_defaults_to_mounted_drive_and_allows_explicit_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            drive = Path(directory) / "MyDrive"
+            with patch("neco.train.COLAB_DRIVE", drive), patch.dict("os.environ", {"COLAB_RELEASE_TAG": "test"}):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        parse_args([])
+                self.assertEqual(parse_args(["--output-dir", directory]).output_dir, Path(directory))
+                drive.mkdir()
+                self.assertEqual(parse_args([]).output_dir, drive / "NeCO" / "runs")
+
     def test_new_dataset_and_model_can_use_the_shared_runner(self):
         def splits(root, *, image_size, split_seed):
             data = TensorDataset(torch.zeros(2, 3, image_size, image_size), torch.tensor([0, 1]))

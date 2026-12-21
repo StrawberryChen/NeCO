@@ -8,7 +8,7 @@ Open this folder as a new PyCharm project. Select the project interpreter at `.v
 
     python3 -m venv .venv
     source .venv/bin/activate
-    python -m pip install -e '.[experiments,wandb]'
+    python -m pip install -e '.[experiments,wandb,analysis]'
     python -m unittest discover -s tests -v
 
 The core operator requires PyTorch. Use a PyTorch and torchvision build suitable for your training hardware.
@@ -99,7 +99,31 @@ The fused width variants `neco-resnet18-original-init-linear-dendrites-fused-wid
 
 Each run saves epoch logs, its checkpoint, and results used in the suite's CSV summary. Pass `--wandb-mode online` to log to W&B or `--variant VARIANT` to run one member of a comparison. By default, W&B uses a separate project for each dataset (`neco-vision-flowers102`, `neco-vision-fgvc-aircraft`, and so on). Pass `--project NAME` to override the destination explicitly.
 
+On Colab, mount Google Drive once in a notebook cell:
+
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+Training then defaults to `/content/drive/MyDrive/NeCO/runs`, including checkpoints, histories, and result files. Local runs default to `runs`. An explicit `--output-dir` overrides either destination. Dataset downloads still use `--data-root`.
+
 To regenerate local test metrics for a completed run, pass `--evaluate-checkpoint` and the saved `best.pth` or `final.pth` path. The command reads the configuration and validation history from the run directory and evaluates the saved weights.
+
+## Analyze trained NeCO operators
+
+Install the analysis extra and pass a saved checkpoint to the standalone analysis entry point:
+
+    python -m pip install -e '.[experiments,analysis]'
+    python -m neco.analyze --checkpoint path/to/best.pth --device cuda
+
+The script reconstructs the model and data split from the checkpoint configuration. It uses the validation split by default, with `--split test` available for evaluation on the official test split. The batch size, data cache, and output directory can be overridden with `--batch-size`, `--data-root`, and `--output-dir`. Each operator's moments and fractions are accumulated across all examples and spatial positions. Response quantiles use up to 2,048 positions per channel, sampled reproducibly across the split (`--samples-per-channel`). The class heatmap uses the average gate coefficient over the spatial positions of each image, then averages over images of each class. Threshold interventions evaluate the same trained weights with all thresholds set to zero, thresholds set to zero in each stage, or thresholds permuted within each operator.
+
+Outputs default to `analysis/val` next to the checkpoint:
+
+- `A_thresholds.png/.pdf` shows the threshold distribution for every operator.
+- `B_responses.png/.pdf` shows the per-channel dendritic response quantiles and thresholds.
+- `C_class_gates.png/.pdf` shows class-conditional mean gate coefficients in all four stages.
+- `D_threshold_interventions.png/.pdf` shows the accuracy changes under the threshold interventions.
+- `channel_statistics.csv`, `class_gate_means.npz`, `threshold_interventions.csv`, and `analysis_summary.json` contain the numerical results and analysis configuration.
 
 ## Source layout
 
@@ -107,3 +131,4 @@ To regenerate local test metrics for a completed run, pass `--evaluate-checkpoin
 - Register a model factory in `MODELS` in `src/neco/models.py`. It accepts a class count and a small-image stem flag.
 - Register the dataset loader and class count in `DATASETS` in `src/neco/data.py`.
 - Add a training policy in `RECIPES` in `src/neco/recipes.py`. The shared runner is `src/neco/train.py`.
+- `src/neco/analyze.py` provides checkpoint-based analysis of NeCO-ResNet models with sigmoid gates.
