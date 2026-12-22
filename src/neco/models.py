@@ -89,6 +89,56 @@ class _OriginalNeCOBlock(nn.Module):
         return response + residual
 
 
+class CifarResNet20(nn.Module):
+    """Three-stage CIFAR ResNet with three basic blocks per stage."""
+
+    def __init__(self, num_classes, *, block=BasicBlock, width_multiplier=1.0):
+        super().__init__()
+        self.data_bn = nn.BatchNorm2d(3)
+        self.conv1 = nn.Conv2d(3, 16, 3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(16)
+        self.relu = nn.ReLU(inplace=True)
+
+        inputs = 16
+        for stage, channels in enumerate((16, 32, 64), start=1):
+            outputs = int(channels * width_multiplier)
+            stride = 1 if stage == 1 else 2
+            downsample = None
+            if stride != 1 or inputs != outputs:
+                downsample = nn.Sequential(
+                    nn.Conv2d(inputs, outputs, 1, stride=stride, bias=False),
+                    nn.BatchNorm2d(outputs),
+                )
+            setattr(self, f"layer{stage}", nn.Sequential(
+                block(inputs, outputs, stride, downsample),
+                block(outputs, outputs, 1, None),
+                block(outputs, outputs, 1, None),
+            ))
+            inputs = outputs
+
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        self.fc = nn.Linear(inputs, num_classes)
+        nn.init.trunc_normal_(self.fc.weight, std=0.02)
+        nn.init.zeros_(self.fc.bias)
+
+    def forward(self, x):
+        x = self.relu(self.bn1(self.conv1(self.data_bn(x))))
+        for stage in (self.layer1, self.layer2, self.layer3):
+            x = stage(x)
+        return self.fc(self.avgpool(x).flatten(1))
+
+
+def cifar_resnet20(num_classes, *, cifar=False):
+    """Use the same initial shared layers as the width-1.0 NeCO model."""
+    with torch.random.fork_rng(devices=[]):
+        reference = CifarResNet20(num_classes, block=_OriginalNeCOBlock).state_dict()
+    model = CifarResNet20(num_classes)
+    state = model.state_dict()
+    state.update({name: value for name, value in reference.items() if name in state})
+    model.load_state_dict(state, strict=True)
+    return model
+
+
 class OriginalNeCONet18(nn.Module):
     """Original NeCONet18 architecture, with the DendriteNet10 parameter layout."""
 
@@ -243,6 +293,10 @@ def neco_resnet18_original_init_linear_dendrites_fused(
     model = neco_resnet18_original_init_linear_dendrites(
         num_classes, cifar=cifar, trainable_soma_theta=trainable_soma_theta, width_multiplier=width_multiplier
     )
+    return _fuse_neco_projections(model, synaptic_softsign=synaptic_softsign, synaptic_alpha_init=synaptic_alpha_init)
+
+
+def _fuse_neco_projections(model, *, synaptic_softsign=False, synaptic_alpha_init=1.0):
     # Allocating the new convolutions should not change the RNG state after model construction.
     with torch.random.fork_rng(devices=[]), torch.no_grad():
         for module in model.modules():
@@ -265,6 +319,16 @@ def neco_resnet18_original_init_linear_dendrites_fused(
                         device=projection.weight.device, dtype=projection.weight.dtype,
                     )
     return model
+
+
+def neco_cifar_resnet20_fused(num_classes, *, cifar=False, width_multiplier=1.0):
+    """Use fused NeCO operators throughout the nine CIFAR residual blocks."""
+    model = CifarResNet20(num_classes, block=_OriginalNeCOBlock, width_multiplier=width_multiplier)
+    for module in model.modules():
+        if isinstance(module, NeCOConv2d):
+            module.synapse_act = nn.Identity()
+            module.dendrite_act = nn.Identity()
+    return _fuse_neco_projections(model)
 
 
 def neco_resnet18_original_init_linear_dendrites_fused_local_membrane(num_classes, *, cifar=False, optimized=False):
@@ -356,6 +420,11 @@ class ModelSpec:
 
 # Factories accept the class count and the stem choice from the dataset spec.
 MODELS = {
+    "cifar-resnet20": ModelSpec(cifar_resnet20),
+    "neco-cifar-resnet20-fused": ModelSpec(neco_cifar_resnet20_fused),
+    "neco-cifar-resnet20-fused-width1.5": ModelSpec(partial(neco_cifar_resnet20_fused, width_multiplier=1.5)),
+    "neco-cifar-resnet20-fused-width2": ModelSpec(partial(neco_cifar_resnet20_fused, width_multiplier=2.0)),
+    "neco-cifar-resnet20-fused-width2.7": ModelSpec(partial(neco_cifar_resnet20_fused, width_multiplier=2.7)),
     "resnet18": ModelSpec(standard_resnet18),
     "resnet18-original-init": ModelSpec(resnet18_original_init),
     "bsconv-u-resnet18": ModelSpec(official_bsconv_u_resnet18),

@@ -83,6 +83,16 @@ Compare `--model neco-resnet18-original-init-linear-dendrites-fused` with `--mod
 
 The fused width variants `neco-resnet18-original-init-linear-dendrites-fused-width1.5` and `neco-resnet18-original-init-linear-dendrites-fused-width2` scale the four residual stages to 96/192/384/768 or 128/256/512/1024 channels. Both retain the 64-channel stem, two blocks per stage, fused initialization and trainable somatic thresholds. On FGVC-Aircraft they contain 3,300,708 and 5,786,276 parameters, respectively.
 
+For CIFAR, the `cifar-resnet20` baseline and the following fused NeCO models use a 16-channel, stride-one stem, three stages with three residual blocks each, and the default dataset training recipe. The stem, input normalization, shortcut projections and classifier follow the same layout across these models. NeCO replaces the 18 residual-branch convolutions, uses fused initialization with learnable thresholds, and omits the block ReLUs as in the fused ResNet18 model.
+
+| `--model` | Stage channels | CIFAR100 parameters |
+| --- | --- | ---: |
+| `cifar-resnet20` | 16 / 32 / 64 | 278,330 |
+| `neco-cifar-resnet20-fused` | 16 / 32 / 64 | 48,154 |
+| `neco-cifar-resnet20-fused-width1.5` | 24 / 48 / 96 | 96,378 |
+| `neco-cifar-resnet20-fused-width2` | 32 / 64 / 128 | 160,314 |
+| `neco-cifar-resnet20-fused-width2.7` | 43 / 86 / 172 | 274,351 |
+
 ## Run a comparison
 
 | Experiment | Variants |

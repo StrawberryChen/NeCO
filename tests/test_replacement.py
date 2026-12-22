@@ -459,6 +459,45 @@ class ReplacementTests(unittest.TestCase):
             images = torch.randn(2, 3, 224, 224)
             torch.testing.assert_close(fused(images), baseline(images))
 
+    def test_cifar_resnet20_widths_and_fused_operators(self):
+        torch.manual_seed(42)
+        baseline = MODELS["cifar-resnet20"].build(100, cifar=True).eval()
+        self.assertEqual(sum(p.numel() for p in baseline.parameters()), 278_330)
+        sample = torch.randn(2, 3, 32, 32)
+        variants = (
+            ("", (16, 32, 64), 48_154),
+            ("-width1.5", (24, 48, 96), 96_378),
+            ("-width2", (32, 64, 128), 160_314),
+            ("-width2.7", (43, 86, 172), 274_351),
+        )
+        for suffix, channels, params in variants:
+            with self.subTest(suffix=suffix), torch.inference_mode():
+                torch.manual_seed(42)
+                model = MODELS[f"neco-cifar-resnet20-fused{suffix}"].build(100, cifar=True).eval()
+                self.assertEqual(sum(p.numel() for p in model.parameters()), params)
+                self.assertEqual((model.conv1.out_channels, model.conv1.stride), (16, (1, 1)))
+                torch.testing.assert_close(model.conv1.weight, baseline.conv1.weight, rtol=0, atol=0)
+                response = model.relu(model.bn1(model.conv1(model.data_bn(sample))))
+                for stage, width, size in zip((model.layer1, model.layer2, model.layer3), channels, (32, 16, 8)):
+                    self.assertEqual(len(stage), 3)
+                    response = stage(response)
+                    self.assertEqual(response.shape, (2, width, size, size))
+                operators = [layer for layer in model.modules() if isinstance(layer, NeCOConv2d)]
+                self.assertEqual(len(operators), 18)
+                for operator in operators:
+                    self.assertIsInstance(operator.synapse_proj, nn.Identity)
+                    self.assertIsInstance(operator.synapse_act, nn.Identity)
+                    self.assertIsInstance(operator.dendrite_act, nn.Identity)
+                    self.assertFalse(operator.disable_soma_gate)
+                    self.assertTrue(operator.soma_theta.requires_grad)
+                    self.assertTrue(torch.all(operator.soma_theta == 0))
+                self.assertEqual(model(sample).shape, (2, 100))
+                if not suffix:
+                    baseline_state = baseline.state_dict()
+                    for name, value in model.state_dict().items():
+                        if name in baseline_state:
+                            torch.testing.assert_close(value, baseline_state[name], rtol=0, atol=0)
+
     def test_wide_fused_models_keep_the_stem_and_compose_the_initial_projections(self):
         base_name = "neco-resnet18-original-init-linear-dendrites-fused"
         torch.manual_seed(42)
