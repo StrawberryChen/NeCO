@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,6 +102,33 @@ class DatasetTests(unittest.TestCase):
                 self.assertEqual(dataset[0][0].shape, (3, 224, 224))
             self.assertEqual(test._split, "test")
 
+    def test_imagenet1k_uses_aligned_official_class_folders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = root / "sample.jpg"
+            Image.new("RGB", (256, 280)).save(sample)
+            for split in ("train", "val"):
+                for class_id in range(1000):
+                    folder = root / split / f"n{class_id:08d}"
+                    folder.mkdir(parents=True)
+                    os.link(sample, folder / "sample.jpg")
+
+            train, val, test = DATASETS["imagenet1k"].splits(root, image_size=224, split_seed=42)
+            self.assertEqual(tuple(map(len, (train, val, test))), (1000, 1000, 1000))
+            self.assertEqual(train.class_to_idx, val.class_to_idx)
+            self.assertIs(val, test)
+            self.assertEqual(train[999][1], 999)
+            self.assertEqual(val[999][0].shape, (3, 224, 224))
+
+            (root / "val" / "n00000999").rename(root / "val" / "n00001000")
+            with self.assertRaisesRegex(ValueError, "same 1,000 class directories"):
+                DATASETS["imagenet1k"].splits(root, image_size=224, split_seed=42)
+
+    def test_imagenet1k_missing_data_reports_preparation_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(FileNotFoundError, "ILSVRC2012_img_train.tar"):
+                DATASETS["imagenet1k"].splits(directory, image_size=224, split_seed=42)
+
     def test_stanford_datasets_hold_out_stratified_validation_and_keep_clean_test(self):
         from datasets import ClassLabel, Dataset, Features, Image as HFImage, Value, load_dataset
 
@@ -159,6 +187,7 @@ class DatasetTests(unittest.TestCase):
     def test_new_datasets_select_correct_heads_stems_and_training_recipes(self):
         for name, classes, size, batch, recipe in (
             ("cifar100", 100, 32, 128, "cifar-adamw"),
+            ("imagenet1k", 1000, 224, 32, "imagenet-adamw"),
             ("fgvc-aircraft", 100, 224, 32, "flowers-adamw"),
             ("dtd", 47, 224, 32, "flowers-adamw"),
             ("food101", 101, 224, 32, "flowers-adamw"),

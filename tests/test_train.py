@@ -2,6 +2,7 @@ import contextlib
 import csv
 import io
 import json
+import random
 import sys
 import tempfile
 import unittest
@@ -10,14 +11,24 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+import numpy as np
 from torch import nn
-from torch.utils.data import TensorDataset
+from torch.utils.data import Dataset, TensorDataset
 
 from neco.data import DATASETS, DatasetSpec
 from neco.layers import NeCOConv2d
 from neco.models import MODELS, ModelSpec
 from neco.recipes import RECIPES
 from neco.train import build_model, main, parse_args, run_epoch
+
+
+class RandomizedImages(Dataset):
+    def __len__(self):
+        return 6
+
+    def __getitem__(self, index):
+        noise = random.random() + float(np.random.random()) + float(torch.rand(()))
+        return torch.full((3, 8, 8), index + noise), index % 2
 
 
 class TrainEntryPointTests(unittest.TestCase):
@@ -122,6 +133,69 @@ class TrainEntryPointTests(unittest.TestCase):
             wandb.init.assert_called_once()
             with (output / "summary.csv").open() as summary:
                 self.assertEqual([row["variant"] for row in csv.DictReader(summary)], ["sample-model"])
+
+    def test_resume_restores_training_state_and_wandb_history(self):
+        def splits(root, *, image_size, split_seed):
+            evaluation = TensorDataset(torch.ones(2, 3, 8, 8), torch.tensor([0, 1]))
+            return RandomizedImages(), evaluation, evaluation
+
+        def factory(num_classes, *, cifar):
+            return nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Dropout(0.2), nn.Linear(3, num_classes))
+
+        class FakeRun:
+            def __init__(self, step=0, interrupt=False):
+                self.step = step
+                self.interrupt = interrupt
+                self.logged_steps = []
+                self.summary = {}
+
+            def log(self, record, *, step, commit):
+                if self.interrupt and step == 2:
+                    raise RuntimeError("simulated interruption")
+                self.logged_steps.append(step)
+                self.step = step + 1
+
+            def finish(self):
+                pass
+
+        for recipe in ("imagenet-adamw", "flowers-adamw"):
+            with self.subTest(recipe=recipe), tempfile.TemporaryDirectory() as directory:
+                continuous_run, interrupted_run, resumed_run = FakeRun(), FakeRun(interrupt=True), FakeRun(step=2)
+                wandb = SimpleNamespace(init=Mock(side_effect=[continuous_run, interrupted_run, resumed_run]))
+                spec = DatasetSpec(splits, num_classes=2, image_size=8, recipe=recipe)
+                cli = ["--dataset", "sample-data", "--model", "sample-model", "--epochs", "3", "--eval-every", "1",
+                       "--device", "cpu", "--workers", "0", "--batch-size", "2", "--resume", "--wandb-mode", "online"]
+                with patch.dict(sys.modules, {"wandb": wandb}), patch.dict(DATASETS, {"sample-data": spec}), \
+                        patch.dict(MODELS, {"sample-model": ModelSpec(factory)}), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    continuous = Path(directory) / "continuous"
+                    restarted = Path(directory) / "restarted"
+                    main(cli + ["--output-dir", str(continuous)])
+                    with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
+                        main(cli + ["--output-dir", str(restarted)])
+
+                    folders = [next(path.iterdir()) / "sample-model" for path in (continuous, restarted)]
+                    saved = torch.load(folders[1] / "latest.pth", weights_only=True)
+                    self.assertEqual(saved["epoch"], 2)
+                    self.assertTrue(saved["optimizer_state"]["state"])
+                    # The training state is authoritative even if interruption damages the history file.
+                    (folders[1] / "history.jsonl").write_text("interrupted")
+                    with patch("neco.train.run_epoch", wraps=run_epoch) as resumed_epoch:
+                        main(cli + ["--output-dir", str(restarted)])
+                    self.assertEqual([call.args[3] for call in resumed_epoch.call_args_list],
+                                     ["Train 3/3", "Val 3/3", "Final test"])
+                    self.assertEqual(wandb.init.call_args_list[1].kwargs["id"], wandb.init.call_args_list[2].kwargs["id"])
+                    self.assertEqual(resumed_run.logged_steps, [2, 3, 4])
+
+                    full, resumed = (torch.load(folder / "latest.pth", weights_only=True) for folder in folders)
+                    for key in full["model_state"]:
+                        torch.testing.assert_close(full["model_state"][key], resumed["model_state"][key], rtol=0, atol=0)
+                    for path in folders:
+                        records = [json.loads(line) for line in (path / "history.jsonl").read_text().splitlines()]
+                        self.assertEqual([row["epoch"] for row in records], [1, 2, 3])
+                    results = [json.loads((folder / "result.json").read_text()) for folder in folders]
+                    self.assertEqual(results[0]["test"], results[1]["test"])
+                    self.assertEqual(results[0]["test_epoch"], results[1]["test_epoch"])
 
 
 if __name__ == "__main__":

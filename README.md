@@ -38,6 +38,7 @@ Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102.
 | --- | ---: | --- | --- | --- | ---: |
 | `cifar10` | 10 | 32×32 | 45,000 / 5,000 / 10,000 | `cifar-sgd` | 128 |
 | `cifar100` | 100 | 32×32 | 45,000 / 5,000 / 10,000 | `cifar-adamw` | 128 |
+| `imagenet1k` | 1,000 | 224×224 | 1,281,167 / 50,000 / official val reused | `imagenet-adamw` | 32 |
 | `flowers102` | 102 | 224×224 | 1,020 / 1,020 / 6,149 | `flowers-adamw` | 32 |
 | `fgvc-aircraft` | 100 | 224×224 | Official train / val / test (10,000 total) | `flowers-adamw` | 32 |
 | `dtd` | 47 | 224×224 | 1,880 / 1,880 / 1,880 | `flowers-adamw` | 32 |
@@ -47,6 +48,14 @@ Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102.
 
 CIFAR-10/100 use stratified validation holdouts with the CIFAR stem. CIFAR-100 follows the earlier normalized CIFAR-100 training protocol. Flowers102, FGVC-Aircraft (variant labels), and DTD (official partition 1) use their official splits. Food101 uses a seeded 90/10 holdout of its official training split and the official test split. Stanford Cars and Stanford Dogs hold out 10% of the official training split by stratified sampling and retain the official test split. They use the [Stanford Cars](https://huggingface.co/datasets/tanganke/stanford_cars) and [Stanford Dogs](https://huggingface.co/datasets/RMASD/stanford-dogs) mirrors on Hugging Face, respectively, with the `datasets` package included in the experiments extra. `--split-seed` defaults to 42 and controls the holdouts independently of model initialization. The 224×224 datasets share ImageNet normalization, training augmentation, and evaluation preprocessing. Downloads are cached under `--data-root`.
 
+ImageNet-1K uses the full official training split, the 1,000-class classification head, and the ImageNet stem. Its official labeled validation split is used for periodic evaluation and the reported final-epoch result (stored under `test` in the shared runner). Obtain the dataset from [ImageNet](https://image-net.org/challenges/LSVRC/2012/2012-downloads.php) and set `--data-root` to a directory containing `train/` and `val/`, each with the same 1,000 WordNet class folders. The loader also accepts the original `ILSVRC2012_img_train.tar`, `ILSVRC2012_img_val.tar`, and `ILSVRC2012_devkit_t12.tar.gz` in the root and delegates extraction to torchvision (install `scipy` if needed). Allow sufficient storage for both the archives and extracted files. The dataset is not downloaded automatically.
+
+    python -m neco.train \
+        --dataset imagenet1k \
+        --data-root /path/to/imagenet \
+        --model neco-resnet18-original-init-linear-dendrites-fused-width2 \
+        --epochs 100 --eval-every 5 --amp --wandb-mode online --resume
+
 ### Training recipes
 
 | Recipe | Optimizer | Learning rate | Schedule | Test checkpoint |
@@ -54,6 +63,7 @@ CIFAR-10/100 use stratified validation holdouts with the CIFAR stem. CIFAR-100 f
 | `cifar-sgd` | SGD | 0.1 | Drops after 100, 150, 180 epochs | Final epoch |
 | `cifar-adamw` | AdamW | 0.0005 | 5-epoch warmup, cosine decay to 0.000001 | Best validation Top-1 |
 | `flowers-adamw` | AdamW | 0.0005 | 5-epoch warmup, cosine decay to 0.000001 | Best validation Top-1 |
+| `imagenet-adamw` | AdamW | 0.0005 | 5-epoch warmup, cosine decay to 0.000001 | Final epoch |
 
 The default is 200 epochs with validation every five epochs. The AdamW recipes use weight decay 0.05 and gradient clipping at 1.0.
 
@@ -115,6 +125,8 @@ On Colab, mount Google Drive once in a notebook cell:
     drive.mount("/content/drive")
 
 Training then defaults to `/content/drive/MyDrive/NeCO/runs`, including checkpoints, histories, and result files. Local runs default to `runs`. An explicit `--output-dir` overrides either destination. Dataset downloads still use `--data-root`.
+
+For long experiments, pass `--resume` from the first launch. The runner atomically updates `latest.pth` after every completed epoch with model and optimizer weights, AMP scaler, epoch history, best validation state, random generator states, and the W&B run ID. After an interruption, mount Drive, prepare the same dataset path, and rerun the same command (including the original total `--epochs` and `--resume`). The unfinished epoch is repeated and training continues with the original learning-rate schedule. Online W&B logging resumes the same run. The standard `best.pth` or `final.pth` remains available for evaluation.
 
 To regenerate local test metrics for a completed run, pass `--evaluate-checkpoint` and the saved `best.pth` or `final.pth` path. The command reads the configuration and validation history from the run directory and evaluates the saved weights.
 

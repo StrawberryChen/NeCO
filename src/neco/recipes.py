@@ -50,4 +50,8 @@ RECIPES = {
         optimizer="adamw", batch_size=32, lr=5e-4, weight_decay=0.05, best_checkpoint=True,
         warmup_epochs=5, min_lr=1e-6, grad_clip=1.0, channels_last=True,
     ),
+    "imagenet-adamw": TrainingRecipe(
+        optimizer="adamw", batch_size=32, lr=5e-4, weight_decay=0.05, best_checkpoint=False,
+        warmup_epochs=5, min_lr=1e-6, grad_clip=1.0, channels_last=True,
+    ),
 }

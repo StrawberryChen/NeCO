@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import random
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from statistics import median
@@ -49,6 +50,8 @@ def parse_args(argv=None):
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--evaluate-checkpoint", type=Path,
                         help="Recover test results from a completed training run's checkpoint.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Save full training state every epoch and continue from latest.pth if it exists.")
     parser.add_argument("--output-dir", type=Path,
                         help="Results directory. Defaults to MyDrive/NeCO/runs in Colab and runs locally.")
     parser.add_argument("--epochs", type=int, default=200)
@@ -183,10 +186,49 @@ def benchmark_inference(model, device, image_size, channels_last):
     return {"inference_batch1_ms": median(times), "inference_device": hardware}
 
 
-def _save_checkpoint(path, model, epoch, config):
+def _save_payload(path, payload):
     temporary = path.with_suffix(".tmp")
-    torch.save({"model_state": model.state_dict(), "epoch": epoch, "config": config}, temporary)
+    with temporary.open("wb") as stream:
+        torch.save(payload, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(path)
+
+
+def _save_checkpoint(path, model, epoch, config):
+    _save_payload(path, {"model_state": model.state_dict(), "epoch": epoch, "config": config})
+
+
+def _capture_rng(loaders, device):
+    name, keys, position, has_gauss, cached_gauss = np.random.get_state()
+    return {
+        "python": random.getstate(),
+        "numpy": (name, keys.tolist(), position, has_gauss, cached_gauss),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        "loaders": [loader.generator.get_state() for loader in loaders],
+    }
+
+
+def _restore_rng(state, loaders, device):
+    random.setstate(state["python"])
+    name, keys, position, has_gauss, cached_gauss = state["numpy"]
+    np.random.set_state((name, np.asarray(keys, dtype=np.uint32), position, has_gauss, cached_gauss))
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(state["cuda"], device)
+    for loader, generator_state in zip(loaders, state["loaders"]):
+        loader.generator.set_state(generator_state)
+
+
+def _save_training_state(path, model, optimizer, scaler, config, records, best, best_model, rng, run_id):
+    _save_payload(path, {
+        "model_state": model.state_dict(), "optimizer_state": optimizer.state_dict(),
+        "scaler_state": scaler.state_dict(), "config": config,
+        "epoch": records[-1]["epoch"] if records else 0,
+        "records": records, "best": best, "best_model": best_model,
+        "rng": rng, "wandb_run_id": run_id,
+    })
 
 
 def _test_result(model, test, device, config, best, test_epoch):
@@ -240,6 +282,13 @@ def evaluate_checkpoint(checkpoint, device, data_root=None):
 
 def train_variant(args, variant, output, config, group):
     output.mkdir(parents=True, exist_ok=True)
+    latest = output / "latest.pth"
+    history_path = output / "history.jsonl"
+    if latest.is_file() and not args.resume:
+        raise ValueError(f"Resumable training state exists at {latest}. Pass --resume to continue.")
+    if args.resume and not latest.is_file() and history_path.is_file() and history_path.stat().st_size:
+        raise ValueError(f"Existing training history has no resumable state at {latest}. Choose another --output-dir.")
+    saved = torch.load(latest, map_location="cpu", weights_only=True) if args.resume and latest.is_file() else None
     device = torch.device(args.device)
     recipe = RECIPES[args.recipe]
     channels_last = recipe.channels_last and device.type == "cuda"
@@ -257,18 +306,51 @@ def train_variant(args, variant, output, config, group):
     optimizer = recipe.build_optimizer(model)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and args.amp)
     best = None
+    best_model = None
+    records = []
+    start_epoch = 1
     checkpoint = output / ("best.pth" if recipe.best_checkpoint else "final.pth")
+    run_id = uuid.uuid4().hex[:8] if args.resume and args.wandb_mode != "disabled" else None
+    loaders = (train, val, test)
+    if saved is not None:
+        if saved["config"] != config:
+            raise ValueError(f"Saved configuration differs in {latest}. Use the original arguments or another --output-dir.")
+        model.load_state_dict(saved["model_state"])
+        optimizer.load_state_dict(saved["optimizer_state"])
+        scaler.load_state_dict(saved["scaler_state"])
+        records = saved["records"]
+        best = saved["best"]
+        best_model = saved["best_model"]
+        start_epoch = saved["epoch"] + 1
+        run_id = saved["wandb_run_id"]
+        print(f"Resume {variant} from completed epoch {saved['epoch']}/{args.epochs}", flush=True)
+
     log_run = None
     if args.wandb_mode != "disabled":
         import wandb
+        resume_options = {"id": run_id, "resume": "allow"} if args.resume else {}
         log_run = wandb.init(project=args.project, group=group, name=variant, config=config,
-                             mode=args.wandb_mode, dir=str(output))
+                             mode=args.wandb_mode, dir=str(output), **resume_options)
 
     print(f"{variant} | parameters: {params:,} | train/val/test: "
           f"{len(train.dataset)}/{len(val.dataset)}/{len(test.dataset)}", flush=True)
     try:
-        with (output / "history.jsonl").open("w", encoding="utf-8") as history:
-            for epoch in range(1, args.epochs + 1):
+        if saved is not None:
+            if log_run is not None:
+                for record in records:
+                    if record["epoch"] >= log_run.step:
+                        log_run.log(record, step=record["epoch"], commit=True)
+            _restore_rng(saved["rng"], loaders, device)
+            del saved
+        elif args.resume:
+            _save_training_state(latest, model, optimizer, scaler, config, records, best, best_model,
+                                 _capture_rng(loaders, device), run_id)
+
+        with history_path.open("w", encoding="utf-8") as history:
+            for record in records:
+                history.write(json.dumps(record) + "\n")
+            history.flush()
+            for epoch in range(start_epoch, args.epochs + 1):
                 start = perf_counter()
                 lr = recipe.learning_rate(epoch, args.epochs)
                 for param_group in optimizer.param_groups:
@@ -279,6 +361,7 @@ def train_variant(args, variant, output, config, group):
                 record = {"epoch": epoch, "lr": lr, "train/seconds": perf_counter() - start,
                           **{f"train/{key}": value for key, value in metrics.items()}}
                 line = f"Epoch {epoch}/{args.epochs} | Train Top-1 {metrics['top1']:.2f}%"
+                improved = False
                 if epoch % args.eval_every == 0 or epoch == args.epochs:
                     scores = run_epoch(model, val, device, f"Val {epoch}/{args.epochs}", classes,
                                        channels_last=channels_last)
@@ -286,26 +369,49 @@ def train_variant(args, variant, output, config, group):
                     line += f" | Val Top-1 {scores['top1']:.2f}%"
                     if best is None or scores["top1"] > best["top1"]:
                         best = {"epoch": epoch, **scores}
+                        improved = True
                         if recipe.best_checkpoint:
-                            _save_checkpoint(checkpoint, model, epoch, config)
+                            if args.resume:
+                                best_model = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+                            else:
+                                _save_checkpoint(checkpoint, model, epoch, config)
+                if args.resume:
+                    records.append(record)
+                    _save_training_state(latest, model, optimizer, scaler, config, records, best, best_model,
+                                         _capture_rng(loaders, device), run_id)
+                    if improved and recipe.best_checkpoint:
+                        _save_checkpoint(checkpoint, model, epoch, config)
                 history.write(json.dumps(record) + "\n")
                 history.flush()
                 if log_run is not None:
-                    log_run.log(record)
+                    if args.resume:
+                        log_run.log(record, step=epoch, commit=True)
+                    else:
+                        log_run.log(record)
                 print(line, flush=True)
 
         test_epoch = args.epochs
         if recipe.best_checkpoint:
-            payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-            model.load_state_dict(payload["model_state"])
-            test_epoch = payload["epoch"]
+            if args.resume:
+                model.load_state_dict(best_model)
+                test_epoch = best["epoch"]
+                _save_checkpoint(checkpoint, model, test_epoch, config)
+            else:
+                payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+                model.load_state_dict(payload["model_state"])
+                test_epoch = payload["epoch"]
         else:
             _save_checkpoint(checkpoint, model, test_epoch, config)
         result = _test_result(model, test, device, config, best, test_epoch)
-        _save_result(output, result)
+        if not args.resume:
+            _save_result(output, result)
         if log_run is not None:
             scores = result["test"]
-            log_run.log({f"test/{key}": value for key, value in scores.items()})
+            test_metrics = {f"test/{key}": value for key, value in scores.items()}
+            if args.resume:
+                log_run.log(test_metrics, step=args.epochs + 1, commit=True)
+            else:
+                log_run.log(test_metrics)
             log_run.summary.update({
                 "test_top1": scores["top1"],
                 "test_top5": scores["top5"],
@@ -314,6 +420,8 @@ def train_variant(args, variant, output, config, group):
                 "best_val_epoch": best["epoch"],
                 **result.get("benchmark", {}),
             })
+        if args.resume:
+            _save_result(output, result)
     finally:
         if log_run is not None:
             log_run.finish()
@@ -355,7 +463,8 @@ def main(argv=None):
     output = args.output_dir / group
     # A single-variant launch and a whole-suite launch share completed results.
     config = {key: str(value) if isinstance(value, Path) else value
-              for key, value in vars(args).items() if key not in ("output_dir", "variant", "model", "evaluate_checkpoint")}
+              for key, value in vars(args).items()
+              if key not in ("output_dir", "variant", "model", "evaluate_checkpoint", "resume")}
     variants = SUITES[args.experiment] if args.experiment else (args.model,)
     for variant in (args.variant,) if args.variant else variants:
         variant_config = dict(config, model=variant, variant=variant)

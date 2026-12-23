@@ -68,6 +68,33 @@ def _official_image_splits(root, *, image_size, split_seed, dataset_name, **data
     )
 
 
+def _imagenet1k(root, *, image_size, split_seed):
+    root = Path(root)
+    train_transform, eval_transform = _image_transforms(image_size)
+    splits = []
+    for split, transform in (("train", train_transform), ("val", eval_transform)):
+        folder = root / split
+        if folder.is_dir():
+            data = datasets.ImageFolder(folder, transform=transform)
+            class_to_idx = data.class_to_idx
+        else:
+            archive = root / f"ILSVRC2012_img_{split}.tar"
+            if not archive.is_file():
+                raise FileNotFoundError(
+                    f"ImageNet-1K split not found: {folder}. Prepare the official ImageNet 2012 "
+                    f"class folders or place {archive.name} and the devkit in {root}."
+                )
+            data = datasets.ImageNet(root, split=split, transform=transform)
+            class_to_idx = data.wnid_to_idx
+        splits.append((data, class_to_idx))
+
+    (train_data, train_classes), (val_data, val_classes) = splits
+    if len(train_classes) != 1000 or train_classes != val_classes:
+        raise ValueError("ImageNet-1K train and val must contain the same 1,000 class directories.")
+    # The official validation set is the public labeled evaluation split.
+    return train_data, val_data, val_data
+
+
 def _food101(root, *, image_size, split_seed):
     train_transform, eval_transform = _image_transforms(image_size)
     train_data = datasets.Food101(root, split="train", download=True, transform=train_transform)
@@ -129,6 +156,7 @@ DATASETS = {
         partial(_cifar, dataset_name="CIFAR100", normalization=((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))),
         num_classes=100, image_size=32, recipe="cifar-adamw", small_image_stem=True, fixed_image_size=True,
     ),
+    "imagenet1k": DatasetSpec(_imagenet1k, num_classes=1000, image_size=224, recipe="imagenet-adamw"),
     "flowers102": DatasetSpec(partial(_official_image_splits, dataset_name="Flowers102"),
                               num_classes=102, image_size=224, recipe="flowers-adamw"),
     "fgvc-aircraft": DatasetSpec(partial(_official_image_splits, dataset_name="FGVCAircraft", annotation_level="variant"),
@@ -162,7 +190,8 @@ def build_loaders(args):
     return tuple(
         DataLoader(
             dataset, batch_size=args.batch_size, shuffle=index == 0,
-            num_workers=args.workers, persistent_workers=args.workers > 0,
+            # Recreate worker RNGs at epoch boundaries in resumable runs.
+            num_workers=args.workers, persistent_workers=args.workers > 0 and not getattr(args, "resume", False),
             pin_memory=args.device == "cuda", generator=torch.Generator().manual_seed(args.seed + index),
             worker_init_fn=_seed_worker,
         )
