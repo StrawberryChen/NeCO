@@ -48,13 +48,16 @@ Without model or dataset flags, the command selects NeCO-ResNet18 on Flowers102.
 
 CIFAR-10/100 use stratified validation holdouts with the CIFAR stem. CIFAR-100 follows the earlier normalized CIFAR-100 training protocol. Flowers102, FGVC-Aircraft (variant labels), and DTD (official partition 1) use their official splits. Food101 uses a seeded 90/10 holdout of its official training split and the official test split. Stanford Cars and Stanford Dogs hold out 10% of the official training split by stratified sampling and retain the official test split. They use the [Stanford Cars](https://huggingface.co/datasets/tanganke/stanford_cars) and [Stanford Dogs](https://huggingface.co/datasets/RMASD/stanford-dogs) mirrors on Hugging Face, respectively, with the `datasets` package included in the experiments extra. `--split-seed` defaults to 42 and controls the holdouts independently of model initialization. The 224×224 datasets share ImageNet normalization, training augmentation, and evaluation preprocessing. Downloads are cached under `--data-root`.
 
-ImageNet-1K uses the full official training split, the 1,000-class classification head, and the ImageNet stem. Its official labeled validation split is used for periodic evaluation and the reported final-epoch result (stored under `test` in the shared runner). Obtain the dataset from [ImageNet](https://image-net.org/challenges/LSVRC/2012/2012-downloads.php) and set `--data-root` to a directory containing `train/` and `val/`, each with the same 1,000 WordNet class folders. The loader also accepts the original `ILSVRC2012_img_train.tar`, `ILSVRC2012_img_val.tar`, and `ILSVRC2012_devkit_t12.tar.gz` in the root and delegates extraction to torchvision (install `scipy` if needed). Allow sufficient storage for both the archives and extracted files. The dataset is not downloaded automatically.
+ImageNet-1K uses the full official training split, the 1,000-class classification head, and the ImageNet stem. Its official labeled validation split is used for periodic evaluation and the reported final-epoch result (stored under `test` in the shared runner). Obtain the dataset from [ImageNet](https://image-net.org/challenges/LSVRC/2012/2012-downloads.php) and set `--data-root` to a directory containing `train/` and `val/`, each with the same 1,000 WordNet class folders. The loader verifies the official image counts and 50 validation images per class. It also accepts the original `ILSVRC2012_img_train.tar`, `ILSVRC2012_img_val.tar`, and `ILSVRC2012_devkit_t12.tar.gz` in the root and delegates extraction to torchvision (install `scipy` if needed). Allow sufficient storage for both the archives and extracted files. The dataset is not downloaded automatically.
 
     python -m neco.train \
         --dataset imagenet1k \
         --data-root /path/to/imagenet \
         --model neco-resnet18-original-init-linear-dendrites-fused-width2 \
-        --epochs 100 --eval-every 5 --amp --wandb-mode online --resume
+        --output-dir /path/to/persistent/runs \
+        --epochs 100 --eval-every 5 --batch-size 32 --amp --resume
+
+Add `--preflight-batches 100` to the same command to run a short training and validation check with the real model and data. It reports losses, sampled training throughput, and peak reserved CUDA memory without creating a training run. Remove the flag for the full experiment. A preflight measures the chosen machine and data path. The first epoch in the full run provides an estimate based on the entire training split.
 
 ### Training recipes
 

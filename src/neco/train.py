@@ -3,11 +3,13 @@
 import argparse
 import csv
 import json
+import math
 import os
 import platform
 import random
 import uuid
 from dataclasses import asdict
+from itertools import islice
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -48,8 +50,11 @@ def parse_args(argv=None):
     parser.add_argument("--variant", help="Train one member of a comparison selected with --experiment.")
     parser.add_argument("--recipe", choices=RECIPES, help="Use a training recipe other than the dataset default.")
     parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--evaluate-checkpoint", type=Path,
-                        help="Recover test results from a completed training run's checkpoint.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--evaluate-checkpoint", type=Path,
+                      help="Recover test results from a completed training run's checkpoint.")
+    mode.add_argument("--preflight-batches", type=int,
+                      help="Run up to N training and validation batches without writing run files.")
     parser.add_argument("--resume", action="store_true",
                         help="Save full training state every epoch and continue from latest.pth if it exists.")
     parser.add_argument("--output-dir", type=Path,
@@ -72,7 +77,9 @@ def parse_args(argv=None):
     if args.output_dir is None:
         if COLAB_DRIVE.is_dir():
             args.output_dir = COLAB_DRIVE / "NeCO" / "runs"
-        elif any(key in os.environ for key in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_BACKEND_VERSION")):
+        elif args.preflight_batches is None and any(
+            key in os.environ for key in ("COLAB_RELEASE_TAG", "COLAB_GPU", "COLAB_BACKEND_VERSION")
+        ):
             parser.error("Mount Google Drive in a Colab cell with drive.mount('/content/drive'), "
                          "or specify --output-dir explicitly.")
         else:
@@ -97,6 +104,11 @@ def parse_args(argv=None):
         parser.error("Epochs, validation interval, batch size, and image size must be positive.")
     if min(args.workers, args.seed, args.split_seed) < 0:
         parser.error("Workers and seeds must be nonnegative.")
+    if args.preflight_batches is not None:
+        if args.preflight_batches < 1:
+            parser.error("--preflight-batches must be positive.")
+        if args.experiment and not args.variant:
+            parser.error("--preflight-batches requires one model or one --variant.")
     if dataset.fixed_image_size and args.image_size != dataset.image_size:
         parser.error(f"{args.dataset} uses {dataset.image_size}x{dataset.image_size} images.")
     return args
@@ -117,15 +129,18 @@ def _seed(seed):
 
 
 def run_epoch(model, loader, device, label, classes, *, optimizer=None, scaler=None, channels_last=False,
-              grad_clip=0.0):
+              grad_clip=0.0, max_batches=None):
     training = optimizer is not None
     model.train(training)
     total = 0
     loss_sum = torch.zeros((), device=device)
     top5 = torch.zeros((), dtype=torch.long, device=device)
-    confusion = torch.zeros(classes * classes, dtype=torch.long, device=device)
+    counts = torch.zeros(3, classes, dtype=torch.long, device=device)
+    actual, predicted, correct = counts.unbind()
+    batches = loader if max_batches is None else islice(loader, max_batches)
+    num_batches = len(loader) if max_batches is None else min(len(loader), max_batches)
     with torch.set_grad_enabled(training):
-        for images, labels in tqdm(loader, desc=label, leave=False, mininterval=1.0):
+        for images, labels in tqdm(batches, total=num_batches, desc=label, leave=False, mininterval=1.0):
             images = images.to(device, non_blocking=True)
             if channels_last:
                 images = images.contiguous(memory_format=torch.channels_last)
@@ -146,13 +161,17 @@ def run_epoch(model, loader, device, label, classes, *, optimizer=None, scaler=N
             loss_sum += loss.detach() * labels.numel()
             total += labels.numel()
             pred = logits.detach().topk(min(5, classes), dim=1).indices
-            top5 += pred.eq(labels[:, None]).any(dim=1).sum()
-            confusion += torch.bincount(labels * classes + pred[:, 0], minlength=confusion.numel())
+            matches = pred.eq(labels[:, None])
+            top5 += matches.any(dim=1).sum()
+            ones = torch.ones_like(labels)
+            actual.scatter_add_(0, labels, ones)
+            predicted.scatter_add_(0, pred[:, 0], ones)
+            correct.scatter_add_(0, labels, matches[:, 0].long())
 
-    confusion = confusion.reshape(classes, classes).float()
-    correct = confusion.diag()
-    precision = correct / confusion.sum(dim=0).clamp_min(1)
-    recall = correct / confusion.sum(dim=1).clamp_min(1)
+    if not total:
+        raise ValueError(f"{label} has no samples.")
+    precision = correct / predicted.clamp_min(1)
+    recall = correct / actual.clamp_min(1)
     f1 = 2 * precision * recall / (precision + recall).clamp_min(1e-12)
     return {
         "ce_loss": loss_sum.item() / total,
@@ -162,6 +181,48 @@ def run_epoch(model, loader, device, label, classes, *, optimizer=None, scaler=N
         "recall_macro": 100 * recall.mean().item(),
         "f1_macro": 100 * f1.mean().item(),
     }
+
+
+def _training_components(args, variant, device, recipe, channels_last):
+    model = build_model(args, variant).to(device)
+    if channels_last:
+        model = model.to(memory_format=torch.channels_last)
+    optimizer = recipe.build_optimizer(model)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and args.amp)
+    return model, optimizer, scaler
+
+
+def _preflight(args, variant):
+    device = torch.device(args.device)
+    recipe = RECIPES[args.recipe]
+    channels_last = recipe.channels_last and device.type == "cuda"
+    classes = DATASETS[args.dataset].num_classes
+    _seed(args.seed)
+    train, val, _ = build_loaders(args)
+    model, optimizer, scaler = _training_components(args, variant, device, recipe, channels_last)
+    for group in optimizer.param_groups:
+        group["lr"] = recipe.learning_rate(1, args.epochs)
+    print(f"Preflight {variant} | {len(train.dataset):,} train / {len(val.dataset):,} val "
+          f"| batch size {args.batch_size}", flush=True)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    start = perf_counter()
+    train_scores = run_epoch(model, train, device, "Preflight train", classes, optimizer=optimizer,
+                             scaler=scaler, channels_last=channels_last, grad_clip=recipe.grad_clip,
+                             max_batches=args.preflight_batches)
+    seconds = perf_counter() - start
+    if not optimizer.state:
+        raise RuntimeError("Preflight made no optimizer updates. Check the training precision and gradients.")
+    val_scores = run_epoch(model, val, device, "Preflight val", classes,
+                           channels_last=channels_last, max_batches=args.preflight_batches)
+    if not all(math.isfinite(scores["ce_loss"]) for scores in (train_scores, val_scores)):
+        raise RuntimeError("Preflight produced a nonfinite loss.")
+    samples = min(len(train.dataset), args.preflight_batches * args.batch_size)
+    print(f"Preflight passed | train loss {train_scores['ce_loss']:.4f} "
+          f"| val loss {val_scores['ce_loss']:.4f} | {samples / seconds:.1f} train images/s", flush=True)
+    if device.type == "cuda":
+        peak = torch.cuda.max_memory_reserved(device) / 2**30
+        print(f"Preflight CUDA peak reserved: {peak:.2f} GiB", flush=True)
 
 
 @torch.inference_mode()
@@ -295,16 +356,12 @@ def train_variant(args, variant, output, config, group):
     classes = DATASETS[args.dataset].num_classes
     _seed(args.seed)
     train, val, test = build_loaders(args)
-    model = build_model(args, variant).to(device)
-    if channels_last:
-        model = model.to(memory_format=torch.channels_last)
+    model, optimizer, scaler = _training_components(args, variant, device, recipe, channels_last)
     params = sum(p.numel() for p in model.parameters())
     config = {**config, "params": params, "train_images": len(train.dataset),
               "val_images": len(val.dataset), "test_images": len(test.dataset),
               "test_selection": "best validation Top-1" if recipe.best_checkpoint else "fixed final epoch",
               "recipe_settings": asdict(recipe)}
-    optimizer = recipe.build_optimizer(model)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and args.amp)
     best = None
     best_model = None
     records = []
@@ -358,6 +415,8 @@ def train_variant(args, variant, output, config, group):
                 metrics = run_epoch(model, train, device, f"Train {epoch}/{args.epochs}", classes,
                                     optimizer=optimizer, scaler=scaler, channels_last=channels_last,
                                     grad_clip=recipe.grad_clip)
+                if not math.isfinite(metrics["ce_loss"]):
+                    raise RuntimeError(f"Nonfinite training loss at epoch {epoch}; epoch state was not saved.")
                 record = {"epoch": epoch, "lr": lr, "train/seconds": perf_counter() - start,
                           **{f"train/{key}": value for key, value in metrics.items()}}
                 line = f"Epoch {epoch}/{args.epochs} | Train Top-1 {metrics['top1']:.2f}%"
@@ -365,6 +424,8 @@ def train_variant(args, variant, output, config, group):
                 if epoch % args.eval_every == 0 or epoch == args.epochs:
                     scores = run_epoch(model, val, device, f"Val {epoch}/{args.epochs}", classes,
                                        channels_last=channels_last)
+                    if not math.isfinite(scores["ce_loss"]):
+                        raise RuntimeError(f"Nonfinite validation loss at epoch {epoch}; epoch state was not saved.")
                     record.update({f"val/{key}": value for key, value in scores.items()})
                     line += f" | Val Top-1 {scores['top1']:.2f}%"
                     if best is None or scores["top1"] > best["top1"]:
@@ -457,6 +518,9 @@ def main(argv=None):
     if args.evaluate_checkpoint is not None:
         evaluate_checkpoint(args.evaluate_checkpoint, torch.device(args.device), args.data_root)
         return
+    if args.preflight_batches is not None:
+        _preflight(args, args.variant or args.model)
+        return
     group = f"{args.dataset}_{args.experiment or args.model}_e{args.epochs}_seed{args.seed}"
     if args.recipe != DATASETS[args.dataset].recipe:
         group += f"_{args.recipe}"
@@ -464,7 +528,7 @@ def main(argv=None):
     # A single-variant launch and a whole-suite launch share completed results.
     config = {key: str(value) if isinstance(value, Path) else value
               for key, value in vars(args).items()
-              if key not in ("output_dir", "variant", "model", "evaluate_checkpoint", "resume")}
+              if key not in ("output_dir", "variant", "model", "evaluate_checkpoint", "resume", "preflight_batches")}
     variants = SUITES[args.experiment] if args.experiment else (args.model,)
     for variant in (args.variant,) if args.variant else variants:
         variant_config = dict(config, model=variant, variant=variant)

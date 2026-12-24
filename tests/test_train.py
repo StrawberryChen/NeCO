@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import torch
 import numpy as np
 from torch import nn
-from torch.utils.data import Dataset, TensorDataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 
 from neco.data import DATASETS, DatasetSpec
 from neco.layers import NeCOConv2d
@@ -57,6 +57,51 @@ class TrainEntryPointTests(unittest.TestCase):
         args = parse_args(["--experiment", "resnet18-replacement", "--variant", "resnet18", "--dataset", "cifar10"])
         self.assertIsNone(args.model)
         self.assertEqual((args.variant, args.recipe, args.image_size), ("resnet18", "cifar-sgd", 32))
+
+    def test_epoch_metrics_match_the_confusion_matrix(self):
+        classes = 7
+        logits = torch.randn(13, classes, generator=torch.Generator().manual_seed(4))
+        labels = torch.tensor([0, 1, 1, 2, 1, 3, 4, 4, 6, 6, 3, 3, 0])
+        batch = DataLoader(TensorDataset(logits, labels), batch_size=4)
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = run_epoch(nn.Identity(), batch, torch.device("cpu"), "Validation", classes)
+        top5 = logits.topk(5).indices
+        confusion = torch.bincount(
+            labels * classes + top5[:, 0], minlength=classes**2,
+        ).reshape(classes, classes).float()
+        correct = confusion.diag()
+        precision = correct / confusion.sum(dim=0).clamp_min(1)
+        recall = correct / confusion.sum(dim=1).clamp_min(1)
+        f1 = 2 * precision * recall / (precision + recall).clamp_min(1e-12)
+        self.assertAlmostEqual(result["top1"], 100 * correct.sum().item() / len(labels))
+        self.assertAlmostEqual(result["top5"], 100 * top5.eq(labels[:, None]).any(1).sum().item() / len(labels))
+        self.assertAlmostEqual(result["precision_macro"], 100 * precision.mean().item())
+        self.assertAlmostEqual(result["recall_macro"], 100 * recall.mean().item())
+        self.assertAlmostEqual(result["f1_macro"], 100 * f1.mean().item())
+
+    def test_preflight_checks_batches_without_creating_run_files(self):
+        def splits(root, *, image_size, split_seed):
+            sample = RandomizedImages()
+            return sample, sample, sample
+
+        def factory(num_classes, *, cifar):
+            return nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, num_classes))
+
+        spec = DatasetSpec(splits, num_classes=2, image_size=8, recipe="imagenet-adamw")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(DATASETS, {"preflight-data": spec}), \
+                patch.dict(MODELS, {"preflight-model": ModelSpec(factory)}), \
+                patch("neco.train.run_epoch", wraps=run_epoch) as checked_epoch:
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(io.StringIO()):
+                main([
+                    "--model", "preflight-model", "--dataset", "preflight-data", "--device", "cpu",
+                    "--workers", "0", "--preflight-batches", "2", "--batch-size", "2", "--resume",
+                    "--output-dir", directory,
+                ])
+            self.assertIn("Preflight passed", stream.getvalue())
+            self.assertEqual([call.kwargs["max_batches"] for call in checked_epoch.call_args_list], [2, 2])
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_wandb_projects_default_to_dataset_and_allow_explicit_overrides(self):
         for dataset in DATASETS:

@@ -113,7 +113,12 @@ class DatasetTests(unittest.TestCase):
                     folder.mkdir(parents=True)
                     os.link(sample, folder / "sample.jpg")
 
-            train, val, test = DATASETS["imagenet1k"].splits(root, image_size=224, split_seed=42)
+            spec = DATASETS["imagenet1k"]
+            with self.assertRaisesRegex(ValueError, "expected 1,281,167 train and 50,000 val"):
+                spec.splits(root, image_size=224, split_seed=42)
+
+            with patch("neco.data.IMAGENET1K_SPLIT_SIZES", (1000, 1000)):
+                train, val, test = spec.splits(root, image_size=224, split_seed=42)
             self.assertEqual(tuple(map(len, (train, val, test))), (1000, 1000, 1000))
             self.assertEqual(train.class_to_idx, val.class_to_idx)
             self.assertIs(val, test)
@@ -122,7 +127,7 @@ class DatasetTests(unittest.TestCase):
 
             (root / "val" / "n00000999").rename(root / "val" / "n00001000")
             with self.assertRaisesRegex(ValueError, "same 1,000 class directories"):
-                DATASETS["imagenet1k"].splits(root, image_size=224, split_seed=42)
+                spec.splits(root, image_size=224, split_seed=42)
 
     def test_imagenet1k_missing_data_reports_preparation_path(self):
         with tempfile.TemporaryDirectory() as directory:

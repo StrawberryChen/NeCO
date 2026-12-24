@@ -13,6 +13,9 @@ from torchvision import datasets, transforms
 from torchvision.transforms import InterpolationMode
 
 
+IMAGENET1K_SPLIT_SIZES = (1_281_167, 50_000)
+
+
 def _cifar(root, *, image_size, split_seed, dataset_name, normalization=None):
     dataset_type = getattr(datasets, dataset_name)
     train_ops = [
@@ -91,6 +94,16 @@ def _imagenet1k(root, *, image_size, split_seed):
     (train_data, train_classes), (val_data, val_classes) = splits
     if len(train_classes) != 1000 or train_classes != val_classes:
         raise ValueError("ImageNet-1K train and val must contain the same 1,000 class directories.")
+    sizes = (len(train_data), len(val_data))
+    if sizes != IMAGENET1K_SPLIT_SIZES:
+        expected_train, expected_val = IMAGENET1K_SPLIT_SIZES
+        raise ValueError(
+            f"Incomplete or nonstandard ImageNet-1K at {root}: found {sizes[0]:,} train and "
+            f"{sizes[1]:,} val images, expected {expected_train:,} train and {expected_val:,} val."
+        )
+    val_counts = np.bincount(val_data.targets, minlength=len(val_classes))
+    if not np.all(val_counts == IMAGENET1K_SPLIT_SIZES[1] // len(val_classes)):
+        raise ValueError("ImageNet-1K val must have the official balanced class distribution (50 images per class).")
     # The official validation set is the public labeled evaluation split.
     return train_data, val_data, val_data
 
