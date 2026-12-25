@@ -459,6 +459,33 @@ class ReplacementTests(unittest.TestCase):
             images = torch.randn(2, 3, 224, 224)
             torch.testing.assert_close(fused(images), baseline(images))
 
+    def test_resnet34_and_fused_neco_cover_all_residual_blocks(self):
+        base = "neco-resnet34-original-init-linear-dendrites-fused"
+        variants = (
+            ("resnet34", 0, (64, 128, 256, 512)),
+            (base, 32, (64, 128, 256, 512)),
+            (base + "-width1.5", 32, (96, 192, 384, 768)),
+            (base + "-width2", 32, (128, 256, 512, 1024)),
+        )
+        for name, expected_count, widths in variants:
+            with self.subTest(model=name):
+                model = MODELS[name].build(196).eval()
+                stages = (model.layer1, model.layer2, model.layer3, model.layer4)
+                self.assertEqual([len(stage) for stage in stages], [3, 4, 6, 3])
+                self.assertEqual(model.conv1.out_channels, 64)
+                self.assertEqual(tuple(stage[-1].bn2.num_features for stage in stages), widths)
+                self.assertEqual(model.fc.in_features, widths[-1])
+                operators = [layer for layer in model.modules() if isinstance(layer, NeCOConv2d)]
+                self.assertEqual(len(operators), expected_count)
+                for layer in operators:
+                    self.assertIsInstance(layer.synapse_proj, nn.Identity)
+                    self.assertIsInstance(layer.synapse_act, nn.Identity)
+                    self.assertIsInstance(layer.dendrite_act, nn.Identity)
+                    self.assertTrue(layer.soma_theta.requires_grad)
+                    self.assertFalse(layer.disable_soma_gate)
+                with torch.inference_mode():
+                    self.assertEqual(model(torch.randn(1, 3, 224, 224)).shape, (1, 196))
+
     def test_cifar_resnet20_widths_and_fused_operators(self):
         torch.manual_seed(42)
         baseline = MODELS["cifar-resnet20"].build(100, cifar=True).eval()

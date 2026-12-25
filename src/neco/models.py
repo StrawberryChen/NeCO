@@ -6,7 +6,7 @@ from typing import Callable
 
 import torch
 from torch import nn
-from torchvision.models import resnet18
+from torchvision.models import resnet18, resnet34
 from torchvision.models.resnet import BasicBlock, ResNet
 
 from .layers import (
@@ -27,15 +27,23 @@ class _WideResNet18(ResNet):
         return super()._make_layer(block, int(planes * self.width_multiplier), blocks, stride, dilate)
 
 
+def _adapt_resnet_stem(model, cifar):
+    if cifar:
+        model.conv1 = nn.Conv2d(3, 64, 3, stride=1, padding=1, bias=False)
+        model.maxpool = nn.Identity()
+    return model
+
+
 def standard_resnet18(num_classes, *, cifar=False, width_multiplier=1.0):
     if width_multiplier == 1.0:
         model = resnet18(weights=None, num_classes=num_classes)
     else:
         model = _WideResNet18(num_classes, width_multiplier)
-    if cifar:
-        model.conv1 = nn.Conv2d(3, 64, 3, stride=1, padding=1, bias=False)
-        model.maxpool = nn.Identity()
-    return model
+    return _adapt_resnet_stem(model, cifar)
+
+
+def standard_resnet34(num_classes, *, cifar=False):
+    return _adapt_resnet_stem(resnet34(weights=None, num_classes=num_classes), cifar)
 
 
 def official_bsconv_u_resnet18(num_classes, *, cifar=False):
@@ -139,8 +147,8 @@ def cifar_resnet20(num_classes, *, cifar=False):
     return model
 
 
-class OriginalNeCONet18(nn.Module):
-    """Original NeCONet18 architecture, with the DendriteNet10 parameter layout."""
+class _OriginalNeCONet(nn.Module):
+    """Residual backbone with the original NeCO parameter layout and initialization."""
 
     def __init__(
         self, num_classes, *, cifar=False, hidden_ratio=2.0, activation="relu", disable_soma_gate=False,
@@ -164,10 +172,10 @@ class OriginalNeCONet18(nn.Module):
                     nn.Conv2d(inputs, outputs, 1, stride=stride, bias=False),
                     nn.BatchNorm2d(outputs),
                 )
-            setattr(self, f"layer{stage}", nn.Sequential(
-                _OriginalNeCOBlock(inputs, outputs, stride, downsample, **options),
-                _OriginalNeCOBlock(outputs, outputs, 1, None, **options),
-            ))
+            blocks = [_OriginalNeCOBlock(inputs, outputs, stride, downsample, **options)]
+            for _ in range(self.blocks_per_stage[stage - 1] - 1):
+                blocks.append(_OriginalNeCOBlock(outputs, outputs, 1, None, **options))
+            setattr(self, f"layer{stage}", nn.Sequential(*blocks))
             inputs = outputs
 
         self.avgpool = nn.AdaptiveAvgPool2d(1)
@@ -180,6 +188,14 @@ class OriginalNeCONet18(nn.Module):
         for stage in (self.layer1, self.layer2, self.layer3, self.layer4):
             x = stage(x)
         return self.fc(self.avgpool(x).flatten(1))
+
+
+class OriginalNeCONet18(_OriginalNeCONet):
+    blocks_per_stage = (2, 2, 2, 2)
+
+
+class OriginalNeCONet34(_OriginalNeCONet):
+    blocks_per_stage = (3, 4, 6, 3)
 
 
 def _original_neco_initial_state(num_classes, *, cifar, width_multiplier=1.0):
@@ -321,14 +337,24 @@ def _fuse_neco_projections(model, *, synaptic_softsign=False, synaptic_alpha_ini
     return model
 
 
-def neco_cifar_resnet20_fused(num_classes, *, cifar=False, width_multiplier=1.0):
-    """Use fused NeCO operators throughout the nine CIFAR residual blocks."""
-    model = CifarResNet20(num_classes, block=_OriginalNeCOBlock, width_multiplier=width_multiplier)
+def _fuse_linear_dendrites(model):
     for module in model.modules():
         if isinstance(module, NeCOConv2d):
             module.synapse_act = nn.Identity()
             module.dendrite_act = nn.Identity()
     return _fuse_neco_projections(model)
+
+
+def neco_resnet34_original_init_linear_dendrites_fused(num_classes, *, cifar=False, width_multiplier=1.0):
+    """Apply the fused NeCO design to all 32 residual-branch convolutions."""
+    model = OriginalNeCONet34(num_classes, cifar=cifar, width_multiplier=width_multiplier)
+    return _fuse_linear_dendrites(model)
+
+
+def neco_cifar_resnet20_fused(num_classes, *, cifar=False, width_multiplier=1.0):
+    """Use fused NeCO operators throughout the nine CIFAR residual blocks."""
+    model = CifarResNet20(num_classes, block=_OriginalNeCOBlock, width_multiplier=width_multiplier)
+    return _fuse_linear_dendrites(model)
 
 
 def neco_resnet18_original_init_linear_dendrites_fused_local_membrane(num_classes, *, cifar=False, optimized=False):
@@ -426,6 +452,16 @@ MODELS = {
     "neco-cifar-resnet20-fused-width2": ModelSpec(partial(neco_cifar_resnet20_fused, width_multiplier=2.0)),
     "neco-cifar-resnet20-fused-width2.7": ModelSpec(partial(neco_cifar_resnet20_fused, width_multiplier=2.7)),
     "resnet18": ModelSpec(standard_resnet18),
+    "resnet34": ModelSpec(standard_resnet34),
+    "neco-resnet34-original-init-linear-dendrites-fused": ModelSpec(
+        neco_resnet34_original_init_linear_dendrites_fused
+    ),
+    "neco-resnet34-original-init-linear-dendrites-fused-width1.5": ModelSpec(
+        partial(neco_resnet34_original_init_linear_dendrites_fused, width_multiplier=1.5)
+    ),
+    "neco-resnet34-original-init-linear-dendrites-fused-width2": ModelSpec(
+        partial(neco_resnet34_original_init_linear_dendrites_fused, width_multiplier=2.0)
+    ),
     "resnet18-original-init": ModelSpec(resnet18_original_init),
     "bsconv-u-resnet18": ModelSpec(official_bsconv_u_resnet18),
     "neco-resnet18": ModelSpec(neco_resnet18),
