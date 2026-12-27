@@ -40,6 +40,8 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default="online")
     parser.add_argument("--force", action="store_true", help="Recompute completed models.")
+    parser.add_argument("--distribution-only", action="store_true",
+                        help="Plot test feature distributions for completed reports without refitting probes.")
     args = parser.parse_args(argv)
     if args.batch_size < 1 or args.workers < 0:
         parser.error("Use a positive batch size and nonnegative worker count.")
@@ -98,7 +100,7 @@ def make_loaders(args, dataset, size, seed):
     ]
 
 
-def extract(model, loaders, device):
+def extract(model, loaders, device, *, stages_only=False):
     """Pool on device before copying each batch. Use every gate, before BN and residual addition."""
     features = defaultdict(list)
     labels = []
@@ -113,6 +115,8 @@ def extract(model, loaders, device):
     for stage in range(1, 5):
         layer = getattr(model, f"layer{stage}")
         handles.append(layer.register_forward_hook(capture(f"S{stage}")))
+        if stages_only:
+            continue
         for block, unit in enumerate(layer, 1):
             for conv in (1, 2):
                 op = getattr(unit, f"conv{conv}")
@@ -120,9 +124,10 @@ def extract(model, loaders, device):
                     prefix = f"S{stage}.B{block}.C{conv}"
                     handles.append(op.dendrite_spatial.register_forward_hook(capture(prefix + ".V")))
                     handles.append(op.register_forward_hook(capture(prefix + ".Y")))
+    split_names = ("test",) if stages_only else SPLITS
     try:
         with torch.inference_mode():
-            for split, loader in zip(SPLITS, loaders):
+            for split, loader in zip(split_names, loaders):
                 for images, target in tqdm(loader, desc=split, leave=False):
                     logits = model(images.to(device, non_blocking=True))
                     predictions.append(logits.argmax(1).cpu())
@@ -133,18 +138,23 @@ def extract(model, loaders, device):
     counts = [len(loader.dataset) for loader in loaders]
     y = torch.cat(labels).split(counts)
     pred = torch.cat(predictions).split(counts)
-    scores = {name: 100 * (p == t).float().mean().item() for name, p, t in zip(SPLITS, pred, y)}
+    scores = {name: 100 * (p == t).float().mean().item() for name, p, t in zip(split_names, pred, y)}
     return features, counts, y, scores
 
 
-def separation(x, labels, classes):
-    """Trace ratio on unit-length vectors, weighted by the number of examples per class."""
+def scatter_distances(x, labels, classes):
+    """Per-image squared distances whose means are the two scatter traces."""
     x = F.normalize(x, dim=1)
     counts = torch.bincount(labels, minlength=classes)
     centers = x.new_zeros(classes, x.shape[1]).index_add_(0, labels, x)
     centers /= counts.clamp_min(1)[:, None]
-    between = ((centers - x.mean(0)).square().sum(1) * counts).sum() / len(x)
-    within = (x - centers[labels]).square().sum() / len(x)
+    own = centers[labels]
+    return (own - x.mean(0)).square().sum(1), (x - own).square().sum(1)
+
+
+def separation(x, labels, classes):
+    """Trace ratio on unit-length vectors, weighted by the number of examples per class."""
+    between, within = (values.mean() for values in scatter_distances(x, labels, classes))
     if within <= 0:
         raise ValueError("Degenerate within-class scatter.")
     return dict(between=between.item(), within=within.item(), ratio=(between / within).item())
@@ -177,15 +187,21 @@ def probe(features, labels, classes):
                 **separation(test, ys, classes))
 
 
-def analyze(path, payload, loaders, args):
+def load_model(payload, device):
     config = payload["config"]
     name = config.get("variant") or config["model"]
     spec = DATASETS[config["dataset"]]
     model = MODELS[name].build(spec.num_classes, cifar=spec.small_image_stem)
     model.load_state_dict(payload["model_state"])
-    model.requires_grad_(False).eval().to(args.device)
-    if args.device == "cuda":
+    model.requires_grad_(False).eval().to(device)
+    if device == "cuda":
         model.to(memory_format=torch.channels_last)
+    return model
+
+
+def analyze(path, payload, loaders, args):
+    spec = DATASETS[payload["config"]["dataset"]]
+    model = load_model(payload, args.device)
     features, counts, labels, head = extract(model, loaders, args.device)
     if any(len(y.unique()) != spec.num_classes for y in labels):
         raise ValueError("Incomplete class coverage in a split.")
@@ -264,8 +280,75 @@ def summarize(output, dataset, reports):
         plt.close(fig)
 
 
+def distribution_reports(args, output, dataset):
+    """Reuse the exact model selection of the completed comparison, including its widths."""
+    paths = sorted(output.glob("*/report.json"))
+    if not paths:
+        raise FileNotFoundError(f"No probe reports in {output}")
+    reports = {p.parent.name: json.loads(p.read_text()) for p in paths}
+    keys = {(r["metadata"]["image_size"], r["metadata"]["split_seed"]) for r in reports.values()}
+    if len(keys) != 1:
+        raise ValueError("The reports use different image sizes or splits.")
+    size, seed = keys.pop()
+    spec = DATASETS[dataset]
+    test = make_loaders(args, dataset, size, seed)[-1]
+    rows = []
+    for name, report in reports.items():
+        meta = report["metadata"]
+        path = Path(meta["checkpoint"])
+        with io.BytesIO(path.read_bytes()) as raw:
+            if hashlib.sha256(raw.getbuffer()).hexdigest() != meta["sha256"]:
+                raise ValueError(f"Checkpoint changed since the probe run: {path}")
+            payload = torch.load(raw, map_location="cpu", weights_only=True)
+        model = load_model(payload, args.device)
+        print(f"Extracting test features: {dataset}/{name}", flush=True)
+        features, counts, labels, _ = extract(model, [test], args.device, stages_only=True)
+        if counts[0] != report["sizes"]["test"]:
+            raise ValueError(f"Test split size differs from the report: {name}")
+        for site, parts in features.items():
+            vectors = torch.cat(parts).double()
+            between, within = scatter_distances(vectors, labels[0], spec.num_classes)
+            for index, (label, b, w) in enumerate(zip(labels[0].tolist(), between.tolist(), within.tolist())):
+                rows.append(dict(model=name, site=site, image_index=index, label=label, between=b, within=w))
+    return rows
+
+
+def plot_distributions(args):
+    """Show empirical cumulative distributions without a projection or smoothing."""
+    for dataset in args.dataset:
+        output = args.output_dir / dataset
+        rows = distribution_reports(args, output, dataset)
+        write_csv(output / "feature_distances.csv", rows)
+        fig, axes = plt.subplots(2, 4, figsize=(12, 6), sharey=True, layout="constrained")
+        models = sorted({r["model"] for r in rows}, key=lambda n: (n.startswith("neco"), n))
+        for col in range(4):
+            site = f"S{col + 1}"
+            axes[0, col].set_title(f"Stage {col + 1}")
+            for row, metric in enumerate(("between", "within")):
+                ax = axes[row, col]
+                for name in models:
+                    values = sorted(r[metric] for r in rows if r["model"] == name and r["site"] == site)
+                    cumulative = torch.arange(1, len(values) + 1).numpy() / len(values)
+                    ax.step(values, cumulative, where="post", label=short_name(name),
+                            linestyle="--" if not name.startswith("neco") else "-", linewidth=1.6)
+                ax.set_ylim(0, 1.01)
+                ax.grid(alpha=0.2)
+                ax.set_xlabel("Squared distance")
+        axes[0, 0].set_ylabel("Class center to global mean\nCumulative fraction")
+        axes[1, 0].set_ylabel("Image to class center\nCumulative fraction")
+        fig.suptitle(f"{dataset} · Unit-normalized test features")
+        fig.legend(*axes[0, 0].get_legend_handles_labels(), loc="outside lower center", ncols=4, frameon=False)
+        for ext in ("pdf", "png"):
+            fig.savefig(output / f"feature_distributions.{ext}", dpi=200)
+        plt.close(fig)
+        print(f"Saved feature distributions to {output}")
+
+
 def main(argv=None):
     args = parse_args(argv)
+    if args.distribution_only:
+        plot_distributions(args)
+        return
     runs = discover(args)
     for dataset in args.dataset:
         if dataset not in runs:

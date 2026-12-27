@@ -167,6 +167,12 @@ Outputs go to `MyDrive/NeCO/probes/<dataset>` in Colab, or `probes/<dataset>` lo
 - `gates.csv` and `gates.png/.pdf` compare each NeCO operator before and after gating. Positive deltas indicate higher probe accuracy after gating.
 - Each model directory contains `report.json` and `probes.csv` with individual probe scores, scatter statistics, and selected penalties.
 
+To plot the distributions for an existing comparison, use its original output directory:
+
+    python -m neco.probe --dataset stanford-cars --output-dir /content/drive/MyDrive/NeCO/probes/resnet34 --distribution-only
+
+This mode reads the saved reports, verifies each checkpoint hash and extracts only the four stage outputs on the test split. It saves `feature_distances.csv` and `feature_distributions.png/.pdf` alongside the original results. The upper row shows squared distances from each image's class center to the global mean, weighted by class size. The lower row shows squared distances of individual images to their class centers. Both rows show empirical cumulative distributions using unit-normalized pooled features. The means correspond to the two scatter terms in `stages.csv`.
+
 ## Source layout
 
 - `src/neco/layers.py` and `src/neco/replace.py` contain the operator and replacement function.
