@@ -150,6 +150,23 @@ Outputs default to `analysis/val` next to the checkpoint:
 - `D_threshold_interventions.png/.pdf` shows the accuracy changes under the threshold interventions.
 - `channel_statistics.csv`, `class_gate_means.npz`, `threshold_interventions.csv`, and `analysis_summary.json` contain the numerical results and analysis configuration.
 
+## Probe frozen representations
+
+In Colab, mount Google Drive, sign in to W&B, and run from the repository root:
+
+    python -m pip install -e '.[experiments,analysis,wandb]' scipy
+    python -m neco.probe --dataset flowers102 stanford-cars --wandb-mode online
+
+The runner finds `best.pth` for standard ResNet18/34 and fused NeCO variants, including the fixed-zero SiLU control when present. It searches `MyDrive/NeCO/runs` and `MyDrive/neco_tnnls/runs` in Colab, or `runs` locally. Use `--runs-dir ROOT1 ROOT2` for custom roots or `--checkpoint PATH1 PATH2` to select specific files. It uses the original splits and deterministic evaluation crops on all splits. If a neighboring `result.json` exists, the original head's test accuracy is checked against it.
+
+Each probe uses global average pooling. It standardizes channels with training statistics and fits a multiclass ridge classifier on training labels. Validation top-1 selects the penalty. The scatter ratio uses unit-normalized test features and is the sample-weighted between-class scatter divided by within-class scatter. Gate comparisons use the same operator's integrated response and gated output before batch normalization and residual addition.
+
+Outputs go to `MyDrive/NeCO/probes/<dataset>` in Colab, or `probes/<dataset>` locally. Use `--output-dir` to override. Rerunning the command reuses completed reports for matching checkpoints. Use `--force` to recompute.
+
+- `stages.csv` and `stages.png/.pdf` compare the four residual stage outputs.
+- `gates.csv` and `gates.png/.pdf` compare each NeCO operator before and after gating. Positive deltas indicate higher probe accuracy after gating.
+- Each model directory contains `report.json` and `probes.csv` with individual probe scores, scatter statistics, and selected penalties.
+
 ## Source layout
 
 - `src/neco/layers.py` and `src/neco/replace.py` contain the operator and replacement function.
